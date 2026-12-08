@@ -3638,7 +3638,6 @@ dependencies = [
 name = "squeeze"
 version = "0.3.0"
 dependencies = [
- "base64 0.22.1",
  "rfd",
  "serde",
  "serde_json",

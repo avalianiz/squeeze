@@ -38,6 +38,7 @@ impl JobManager {
         start: bool,
     ) -> CompressionJob {
         let id = uuid::Uuid::new_v4().to_string();
+        let input_size_bytes = std::fs::metadata(&input_path).ok().map(|m| m.len());
         let job = CompressionJob {
             id: id.clone(),
             input_path,
@@ -50,6 +51,7 @@ impl JobManager {
             error: None,
             progress_percent: 0.0,
             output_size_bytes: None,
+            input_size_bytes,
             settings,
             output_mode,
             trim,

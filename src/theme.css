@@ -1,0 +1,136 @@
+/* Near-colorless, so the video leads, with one blue that means "squeezing". */
+:root {
+  --squeeze: #62b4ee;
+  --squeeze-hover: #84c6f5;
+  --on-light: #11161c;
+
+  --bg: #0c0d0f;
+  --panel: #0f1012;
+  --surface: rgba(34, 37, 42, 0.6);
+  --surface-raised: #24272c;
+  --ink: #f1f3f6;
+  --ink-muted: #b3b9c1;
+  --ink-faint: #999fa8;
+  --label-ink: #c8cdd4;
+  --line: rgba(236, 240, 246, 0.09);
+  --line-strong: rgba(236, 240, 246, 0.16);
+
+  /* Actions and selection are neutral; blue is kept for squeezing. */
+  --accent: #e8edf2;
+  --accent-hover: #ffffff;
+  --accent-soft: rgba(232, 237, 242, 0.1);
+  --accent-ring: #e8edf2;
+
+  --ok: #8fcba3;
+  --danger: #ff8a8f;
+  --danger-soft: rgba(255, 138, 143, 0.12);
+
+  .ambiance,
+  .drop-overlay {
+    background: var(--bg);
+  }
+
+  .app-shell.is-work {
+    background: var(--panel);
+  }
+
+  .export-actions {
+    background: linear-gradient(180deg, transparent 0%, var(--panel) 18%);
+  }
+
+  .app-shell:not(.is-workbench) .preview:not(.is-expanded) .export-actions {
+    background: var(--panel);
+  }
+
+  .preview:not(.is-expanded) :is(.preview-stage, .preview-video) {
+    background: #08090a;
+  }
+
+  .confirm-dialog,
+  .drop-overlay span,
+  .update-bar {
+    background: #1c1f23;
+  }
+
+  .home-mark {
+    box-shadow: none;
+  }
+
+  /* Neutral controls */
+  button:is(.primary, .update-install),
+  button:is(.primary, .update-install):hover:not(:disabled) {
+    color: var(--on-light);
+    box-shadow: none;
+  }
+
+  button.update-install,
+  .update-bar-progress > span {
+    background: var(--accent);
+  }
+
+  button.update-install:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  .replace-check input[type="checkbox"]:checked::after {
+    border-color: var(--on-light);
+  }
+
+  button.ghost.icon-btn:hover:not(:disabled) {
+    filter: none;
+  }
+
+  .segment {
+    background: rgba(0, 0, 0, 0.26);
+  }
+
+  .queue-item {
+    border-color: transparent;
+  }
+
+  .home-folder-icon {
+    color: var(--ink-muted);
+  }
+
+  .preview:not(.is-expanded) .scrub-track {
+    background: #32363c;
+  }
+
+  .preview:not(.is-expanded) .scrub-dim {
+    background: transparent;
+  }
+
+  /* Squeezing */
+  .status-chip.is-encoding,
+  .status-chip.status-chip-running,
+  .file-rail-status.status-running {
+    color: var(--squeeze);
+  }
+
+  .scrub-range,
+  .scrub-handle,
+  .bar-fill {
+    background: var(--squeeze);
+  }
+
+  .scrub-handle.end {
+    border-color: #fff;
+  }
+
+  .scrub-handle:hover:not(:disabled),
+  .scrub-active .scrub-handle {
+    background: var(--squeeze-hover);
+  }
+
+  .scrub-tooltip {
+    border-color: var(--squeeze);
+    background: var(--on-light);
+  }
+
+  /* The button fills with blue, and stays full for the burst. */
+  .action-progress,
+  .action-primary:has(.squeeze-mark):not(:has(.action-progress)) {
+    background: var(--squeeze);
+    border-color: var(--squeeze);
+  }
+}
