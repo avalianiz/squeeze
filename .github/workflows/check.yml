@@ -1,0 +1,49 @@
+# Typecheck, frontend build, license notices and Rust tests on pull requests.
+
+name: Check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf libssl-dev
+
+      - run: npm ci
+
+      - name: Typecheck and build frontend
+        run: npm run build
+
+      - name: Notices up to date
+        run: npm run notices -- --check
+
+      - name: Rust tests
+        run: |
+          # Tauri won't compile without its sidecars, but the tests never run them.
+          mkdir -p src-tauri/binaries
+          touch src-tauri/binaries/{ffmpeg,ffprobe}-x86_64-unknown-linux-gnu
+          cargo test --locked --lib --manifest-path src-tauri/Cargo.toml
