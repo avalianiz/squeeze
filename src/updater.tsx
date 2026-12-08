@@ -254,9 +254,9 @@ function bannerCopy(phase: Phase): string {
     case "downloading":
       if (phase.total && phase.total > 0) {
         const pct = Math.min(100, Math.round((phase.received / phase.total) * 100));
-        return `Downloading update · ${pct}%`;
+        return `Downloading update, ${pct}%`;
       }
-      return `Downloading update · ${formatBytes(phase.received)}`;
+      return `Downloading update, ${formatBytes(phase.received)}`;
     case "installing":
       return "Installing update";
     case "error":

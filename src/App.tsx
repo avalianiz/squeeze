@@ -16,7 +16,13 @@ import {
 } from "@tauri-apps/plugin-notification";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { UpdateBanner, useAppUpdater } from "./updater";
+import { SqueezeMark } from "./SqueezeMark";
+import { FINALE_SECONDS } from "./squeezeMotion";
+import { SizeSqueezer } from "./stage/SizeSqueezer";
+import { VideoGlow } from "./stage/VideoGlow";
 import "./App.css";
+import "./theme.css";
+import "./stage/stage.css";
 
 function safeFileSrc(path: string) {
   try {
@@ -59,6 +65,7 @@ type FpsCap = "unlimited" | "60" | "30";
 type JobSettingsInput = {
   targetSizeBytes: number;
   muteAudio: boolean;
+  keepOverTarget: boolean;
   maxWidth: number | null;
   maxHeight: number | null;
   maxFps: number | null;
@@ -83,6 +90,7 @@ type PlanPreview = {
 type JobSettings = {
   target_size_bytes: number;
   mute_audio: boolean;
+  keep_over_target?: boolean;
   max_width: number | null;
   max_height: number | null;
   max_fps: number | null;
@@ -97,6 +105,7 @@ type CompressionJob = {
   error: string | null;
   progress_percent: number;
   output_size_bytes: number | null;
+  input_size_bytes?: number | null;
   settings: JobSettings;
   output_mode: OutputMode;
   trim: TrimRange | null;
@@ -123,6 +132,7 @@ type PersistedPrefs = {
   targetSizeMb: number;
   replaceOriginals: boolean;
   muteAudio: boolean;
+  keepOverTarget: boolean;
   fitPreset: FitPreset;
   fpsCap: FpsCap;
   skipReplaceConfirm: boolean;
@@ -131,7 +141,9 @@ type PersistedPrefs = {
 const DEFAULT_TARGET_SIZE_MB = 25;
 const TARGET_PRESETS = [10, 25, 50] as const;
 /** Min inner width for side-by-side preview + export sidebar (queue column still needs 1280). */
-const WORKBENCH_MIN_WIDTH = 1100;
+/** Characters at the end of a queue name that never get truncated. */
+const NAME_TAIL = 12;
+const WORKBENCH_MIN_WIDTH = 860;
 const PREFS_KEY = "squeeze.prefs.v2";
 
 function fitLimits(fit: FitPreset, fps: FpsCap): {
@@ -174,6 +186,7 @@ function loadPrefs(): PersistedPrefs {
     targetSizeMb: DEFAULT_TARGET_SIZE_MB,
     replaceOriginals: false,
     muteAudio: false,
+    keepOverTarget: true,
     fitPreset: "original",
     fpsCap: "unlimited",
     skipReplaceConfirm: false,
@@ -199,6 +212,7 @@ function loadPrefs(): PersistedPrefs {
         : DEFAULT_TARGET_SIZE_MB,
       replaceOriginals: Boolean(parsed.replaceOriginals),
       muteAudio: Boolean(parsed.muteAudio),
+      keepOverTarget: parsed.keepOverTarget !== false,
       fitPreset,
       fpsCap,
       skipReplaceConfirm: Boolean(parsed.skipReplaceConfirm),
@@ -220,7 +234,9 @@ function mbToBytes(mb: number) {
 }
 
 function formatSize(bytes: number) {
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  const mb = bytes / (1024 * 1024);
+  const [value, unit] = mb >= 1024 ? [mb / 1024, "GB"] : [mb, "MB"];
+  return `${Number(value.toFixed(value >= 100 ? 0 : 1))} ${unit}`;
 }
 
 function formatDuration(seconds: number) {
@@ -239,26 +255,6 @@ function formatTimecode(seconds: number) {
   return formatDuration(seconds);
 }
 
-function formatBitrate(bps: number | null | undefined) {
-  if (bps == null || !Number.isFinite(bps) || bps <= 0) {
-    return null;
-  }
-  const mbps = bps / 1_000_000;
-  if (mbps >= 10) {
-    return `${Math.round(mbps)} Mbps`;
-  }
-  if (mbps >= 1) {
-    return `${mbps.toFixed(1)} Mbps`;
-  }
-  return `${Math.round(bps / 1000)} kbps`;
-}
-
-function fileExt(path: string) {
-  const name = fileName(path);
-  const dot = name.lastIndexOf(".");
-  return dot > 0 ? name.slice(dot) : "";
-}
-
 function isTargetPreset(mb: number): mb is (typeof TARGET_PRESETS)[number] {
   return (TARGET_PRESETS as readonly number[]).includes(mb);
 }
@@ -268,7 +264,7 @@ function formatEta(elapsedSeconds: number, percentage: number) {
     return null;
   }
   const remaining = elapsedSeconds * ((100 - percentage) / percentage);
-  return `~${formatDuration(remaining)} left`;
+  return `${formatDuration(remaining)} left`;
 }
 
 function fileName(path: string) {
@@ -300,78 +296,65 @@ function defaultOutputStem(path: string) {
   return `${stem}-compressed`;
 }
 
-function outputExtFor(path: string) {
-  const ext = fileExt(path).toLowerCase();
-  if ([".mp4", ".mov", ".mkv", ".webm", ".m4v"].includes(ext)) {
-    return ext;
-  }
-  return ".mp4";
-}
-
 function statusLabel(status: JobStatus) {
   switch (status) {
     case "draft":
-      return "ready";
+      return "Ready";
     case "queued":
-      return "ready";
+      return "Waiting";
     case "running":
-      return "encoding";
+      return "Encoding";
     case "succeeded":
-      return "done";
+      return "Done";
     case "failed":
-      return "error";
+      return "Failed";
     case "cancelled":
-      return "cancelled";
+      return "Cancelled";
   }
 }
 
-function resolutionShortLabel(
-  height: number | null,
-  width: number | null,
-): string {
-  if (height != null && height > 0) {
-    return `${height}p`;
+/** Finished size next to the original, e.g. "9.8 MB, was 54.2 MB". */
+function resultSummary(job: CompressionJob): string {
+  if (job.skipped) {
+    return "Already small enough, left as is";
   }
-  if (width != null && height != null) {
-    return `${width}×${height}`;
+  if (job.output_size_bytes == null) {
+    return "";
   }
-  return "—";
-}
-
-function targetResolutionLabel(fit: FitPreset, media: Media | null): string {
-  if (fit === "720p") {
-    return "720p";
+  const after = formatSize(job.output_size_bytes);
+  if (
+    job.kind === "squeeze" &&
+    job.output_size_bytes > job.settings.target_size_bytes
+  ) {
+    return `${after}, over your ${formatSize(job.settings.target_size_bytes)} target`;
   }
-  if (fit === "1080p") {
-    return "1080p";
-  }
-  return media ? resolutionShortLabel(media.height, media.width) : "Original";
+  return job.input_size_bytes
+    ? `${after}, was ${formatSize(job.input_size_bytes)}`
+    : after;
 }
 
 function queueMetaSummary(job: CompressionJob): string {
   const parts: string[] = [];
+  const source = job.input_size_bytes;
+  if (job.status === "succeeded") {
+    parts.push(resultSummary(job));
+  } else if (source) {
+    const target = job.settings.target_size_bytes;
+    parts.push(
+      job.kind === "squeeze" && target < source
+        ? `${formatSize(source)} to ${formatSize(target)}`
+        : formatSize(source),
+    );
+  }
   if (job.trim) {
     parts.push(
-      `${formatDuration(job.trim.start_seconds)}–${formatDuration(job.trim.end_seconds)}`,
+      `cut ${formatDuration(job.trim.start_seconds)} to ${formatDuration(job.trim.end_seconds)}`,
     );
   }
   if (job.settings.mute_audio) {
-    parts.push("Muted");
+    parts.push("muted");
   }
-  if (job.status === "succeeded" && job.output_size_bytes != null && !job.skipped) {
-    parts.push(formatSize(job.output_size_bytes));
-  } else if (
-    job.output_size_bytes != null &&
-    job.status !== "succeeded"
-  ) {
-    parts.push(formatSize(job.output_size_bytes));
-  }
-  if (job.skipped && job.status === "succeeded") {
-    parts.push("Kept original");
-  } else if (job.output_path) {
-    parts.push(fileName(job.output_path));
-  }
-  return parts.join(" · ");
+  return parts.filter(Boolean).join(", ");
 }
 
 function IconPlay() {
@@ -548,6 +531,7 @@ function App() {
   const [replaceOriginals, setReplaceOriginals] = useState(prefs.replaceOriginals);
   const [targetSizeMb, setTargetSizeMb] = useState(prefs.targetSizeMb);
   const [muteAudio, setMuteAudio] = useState(prefs.muteAudio);
+  const [keepOverTarget, setKeepOverTarget] = useState(prefs.keepOverTarget);
   const [fitPreset, setFitPreset] = useState<FitPreset>(prefs.fitPreset);
   const [fpsCap, setFpsCap] = useState<FpsCap>(prefs.fpsCap);
   const [planPreview, setPlanPreview] = useState<PlanPreview | null>(null);
@@ -565,9 +549,36 @@ function App() {
     () =>
       typeof window !== "undefined" && window.innerWidth >= WORKBENCH_MIN_WIDTH,
   );
+  const [stagePanel, setStagePanel] = useState<"none" | "settings" | "queue">(
+    "none",
+  );
+  // The job whose mark is playing its ending. Set while rendering, so the mark
+  // carries straight on from the encode instead of unmounting first.
+  const [finishingId, setFinishingId] = useState<string | null>(null);
+  const [seenJobs, setSeenJobs] = useState(jobs);
+  if (jobs !== seenJobs) {
+    setSeenJobs(jobs);
+    const finished = jobs.find(
+      (job) =>
+        job.status === "succeeded" &&
+        !job.skipped &&
+        seenJobs.some((old) => old.id === job.id && old.status === "running"),
+    );
+    if (finished) {
+      setFinishingId(finished.id);
+    }
+  }
+  useEffect(() => {
+    if (!finishingId) {
+      return;
+    }
+    const timer = window.setTimeout(
+      () => setFinishingId(null),
+      FINALE_SECONDS * 1000,
+    );
+    return () => window.clearTimeout(timer);
+  }, [finishingId]);
   const [previewExpanded, setPreviewExpanded] = useState(false);
-  const [filmstripFrames, setFilmstripFrames] = useState<string[]>([]);
-  const [filmstripLoading, setFilmstripLoading] = useState(false);
   const [editingJobId, setEditingJobId] = useState<string | null>(null);
   const [targetCustom, setTargetCustom] = useState(
     () => !isTargetPreset(prefs.targetSizeMb),
@@ -581,6 +592,7 @@ function App() {
   const [confirmDialog, setConfirmDialog] = useState<{
     message: string;
     confirmLabel?: string;
+    cancelLabel?: string;
     danger?: boolean;
     dontAskAgainKey?: "replace";
     resolve: (result: { ok: boolean; dontAskAgain: boolean }) => void;
@@ -595,6 +607,7 @@ function App() {
     message: string,
     opts?: {
       confirmLabel?: string;
+      cancelLabel?: string;
       danger?: boolean;
       dontAskAgainKey?: "replace";
     },
@@ -604,6 +617,7 @@ function App() {
       setConfirmDialog({
         message,
         confirmLabel: opts?.confirmLabel,
+        cancelLabel: opts?.cancelLabel,
         danger: opts?.danger,
         dontAskAgainKey: opts?.dontAskAgainKey,
         resolve,
@@ -626,9 +640,11 @@ function App() {
   const settingsRef = useRef<JobSettingsInput>({
     targetSizeBytes: mbToBytes(prefs.targetSizeMb),
     muteAudio: prefs.muteAudio,
+    keepOverTarget: prefs.keepOverTarget,
     ...fitLimits(prefs.fitPreset, prefs.fpsCap),
   });
   const busyRef = useRef(busy);
+  const confirmOpenRef = useRef(false);
   const mediaRef = useRef(media);
   const jobsRef = useRef(jobs);
   const previewExpandedRef = useRef(previewExpanded);
@@ -644,6 +660,7 @@ function App() {
   );
   replaceRef.current = replaceOriginals;
   busyRef.current = busy;
+  confirmOpenRef.current = confirmDialog != null;
   mediaRef.current = media;
   jobsRef.current = jobs;
   previewExpandedRef.current = previewExpanded;
@@ -661,6 +678,7 @@ function App() {
     return {
       targetSizeBytes: mbToBytes(targetMb),
       muteAudio: mute,
+      keepOverTarget,
       ...fitLimits(fit, fps),
     };
   }
@@ -672,6 +690,7 @@ function App() {
       targetSizeMb,
       replaceOriginals,
       muteAudio,
+      keepOverTarget,
       fitPreset,
       fpsCap,
       skipReplaceConfirm,
@@ -680,6 +699,7 @@ function App() {
     targetSizeMb,
     replaceOriginals,
     muteAudio,
+    keepOverTarget,
     fitPreset,
     fpsCap,
     skipReplaceConfirm,
@@ -698,7 +718,8 @@ function App() {
       setMaximized(true);
       setWorkbench(true);
     }
-    const mockPath = "C:\\Videos\\example-clip.mp4";
+    // &video=<url> plays real footage.
+    const mockPath = params.get("video") ?? "C:\\Videos\\example-clip.mp4";
     const probed: Media = {
       path: mockPath,
       duration_seconds: 60,
@@ -734,37 +755,6 @@ function App() {
       suggested_mute: false,
       suggested_target_mb: null,
     });
-    // Solid JPEG strip frames (1x1 scaled by CSS object-fit) for layout QA.
-    const tones = [
-      "#1a2330",
-      "#203040",
-      "#243848",
-      "#1c2a38",
-      "#2a3c4c",
-      "#223446",
-      "#1e3040",
-      "#263a4a",
-      "#1a2836",
-      "#2c4050",
-      "#203648",
-      "#182430",
-    ];
-    const frames = tones.map((hex) => {
-      const canvas = document.createElement("canvas");
-      canvas.width = 160;
-      canvas.height = 90;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        return "";
-      }
-      ctx.fillStyle = hex;
-      ctx.fillRect(0, 0, 160, 90);
-      ctx.fillStyle = "rgba(7,187,254,0.35)";
-      ctx.fillRect(0, 70, 160, 20);
-      return canvas.toDataURL("image/jpeg", 0.85);
-    });
-    setFilmstripFrames(frames.filter(Boolean));
-    setFilmstripLoading(false);
     const mockSettings: JobSettings = {
       target_size_bytes: 10 * 1024 * 1024,
       mute_audio: false,
@@ -775,6 +765,7 @@ function App() {
     setJobs([
       {
         id: "mock-1",
+        input_size_bytes: Math.round(54.45 * 1024 * 1024),
         input_path: "C:\\Videos\\example-batch.mp4",
         output_path: null,
         status: "queued",
@@ -789,6 +780,7 @@ function App() {
       },
       {
         id: "mock-2",
+        input_size_bytes: Math.round(54.45 * 1024 * 1024),
         input_path: mockPath,
         output_path: null,
         status: "queued",
@@ -799,12 +791,49 @@ function App() {
         output_mode: "copy_beside",
         trim: { start_seconds: 42, end_seconds: 54 },
         kind: "squeeze",
-        output_name: "example-clip",
+        output_name: "League of Legends 2026.11.25 - 22.34.15.05.DVR",
       },
     ]);
+    if (params.get("done") === "1") {
+      setJobs((prev) =>
+        prev.map((job) => ({
+          ...job,
+          status: "succeeded",
+          output_path: job.input_path,
+          output_size_bytes: Math.round(9.8 * 1024 * 1024),
+        })),
+      );
+    }
+    let runTimer: number | undefined;
+    if (params.get("run") === "1") {
+      let percent = 0;
+      const step = () => {
+        percent += 2;
+        const done = percent > 100;
+        setJobs((prev) =>
+          prev.map((job) =>
+            job.id === "mock-2"
+              ? {
+                  ...job,
+                  status: done ? "succeeded" : "running",
+                  progress_percent: Math.min(100, percent),
+                  output_path: done ? job.input_path : null,
+                  output_size_bytes: done ? 9.8 * 1024 * 1024 : null,
+                }
+              : job,
+          ),
+        );
+        if (done) {
+          window.clearInterval(runTimer);
+        }
+      };
+      runTimer = window.setInterval(step, 240);
+      step();
+    }
     if (params.get("fs") === "1") {
       setPreviewExpanded(true);
     }
+    return () => window.clearInterval(runTimer);
   }, []);
 
   useEffect(() => {
@@ -1076,16 +1105,12 @@ function App() {
     setPlaying(false);
     setOutputName(defaultOutputStem(probed.path));
     setPreviewExpanded(false);
-    setFilmstripFrames([]);
-    setFilmstripLoading(true);
   }
 
   function applyJobEditorState(job: CompressionJob, probed: Media) {
     setMedia(probed);
     setPlaying(false);
     setPreviewExpanded(false);
-    setFilmstripFrames([]);
-    setFilmstripLoading(true);
 
     if (job.status !== "queued" && job.status !== "draft") {
       setEditingJobId(null);
@@ -1114,6 +1139,7 @@ function App() {
       setTargetCustom(!isTargetPreset(mb));
     }
     setMuteAudio(job.settings.mute_audio);
+    setKeepOverTarget(job.settings.keep_over_target !== false);
     setReplaceOriginals(job.output_mode === "replace");
     const next = fitFromLimits(
       job.settings.max_width,
@@ -1123,46 +1149,6 @@ function App() {
     setFitPreset(next.fitPreset);
     setFpsCap(next.fpsCap);
   }
-
-  useEffect(() => {
-    const isMock =
-      import.meta.env.DEV &&
-      new URLSearchParams(window.location.search).get("mock") === "workbench";
-    if (isMock) {
-      return;
-    }
-    if (!media) {
-      setFilmstripFrames([]);
-      setFilmstripLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setFilmstripLoading(true);
-    void invoke<{ frames: string[] }>("extract_filmstrip", {
-      path: media.path,
-      count: 12,
-    })
-      .then((result) => {
-        if (!cancelled) {
-          // Backend returns data: URLs (or legacy file paths).
-          setFilmstripFrames(
-            result.frames.map((frame) =>
-              frame.startsWith("data:") ? frame : safeFileSrc(frame),
-            ),
-          );
-          setFilmstripLoading(false);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setFilmstripFrames([]);
-          setFilmstripLoading(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [media?.path]);
 
   function bumpChrome() {
     if (!previewExpanded) {
@@ -1400,6 +1386,7 @@ function App() {
     outputName,
     targetSizeMb,
     muteAudio,
+    keepOverTarget,
     fitPreset,
     fpsCap,
     replaceOriginals,
@@ -1413,7 +1400,25 @@ function App() {
 
     window.clearTimeout(saveTimerRef.current);
 
-    const payload = currentJobPayload(kind);
+    const targetBytes =
+      planPreview?.target_size_bytes ?? mbToBytes(targetSizeMb);
+    const alreadySmall = kind === "squeeze" && targetBytes > media.size_bytes;
+    const hasOtherDrafts =
+      !!editingJobId &&
+      jobsRef.current.some(
+        (j) => j.status === "draft" && j.id !== editingJobId,
+      );
+    if (alreadySmall && !hasOtherDrafts) {
+      setError("This video is already under the target size.");
+      return;
+    }
+
+    let payload = currentJobPayload(kind);
+    // In a batch, cut or mute a small clip without re-encoding it up to the
+    // target. With no edits the backend leaves it alone.
+    if (alreadySmall && (payload.trim || muteAudio)) {
+      payload = currentJobPayload("trim");
+    }
 
     if (kind === "trim" && !payload.trim && !muteAudio) {
       setError("Move the trim handles or turn on Mute audio.");
@@ -1422,16 +1427,6 @@ function App() {
 
     if (kind === "squeeze" && !editingJobId && planPreview?.squeeze_blocked) {
       setError(planPreview.message);
-      return;
-    }
-
-    if (
-      kind === "squeeze" &&
-      media &&
-      (planPreview?.target_size_bytes ?? mbToBytes(targetSizeMb)) >
-        media.size_bytes
-    ) {
-      setError("Target is larger than the source file.");
       return;
     }
 
@@ -1534,22 +1529,6 @@ function App() {
   }
 
   async function clearFinished() {
-    const current = jobsRef.current;
-    const allSucceeded =
-      current.length > 0 &&
-      current.every((job) => job.status === "succeeded");
-    if (allSucceeded) {
-      const { ok } = await askConfirm(
-        "Everything's done. Clear the queue and go back to home?",
-        { confirmLabel: "Go home" },
-      );
-      if (!ok) {
-        return;
-      }
-      await resetToHome();
-      return;
-    }
-
     const { ok } = await askConfirm("Clear finished jobs from the queue?", {
       confirmLabel: "Clear",
     });
@@ -1569,44 +1548,45 @@ function App() {
     }
   }
 
+  /** Drops the whole queue. Only asks when unfinished work would be lost. */
   async function goHome() {
-    if (jobsRef.current.length > 0) {
+    const current = jobsRef.current;
+    if (current.length === 0) {
+      dismissPreview();
+      return;
+    }
+    const encoding = current.some((j) => j.status === "running");
+    const unfinished = current.some(
+      (j) => j.status === "draft" || j.status === "queued",
+    );
+    if (encoding || unfinished) {
       const { ok } = await askConfirm(
-        "Clear the queue and go home? This cancels running jobs.",
-        { confirmLabel: "Clear & go home", danger: true },
+        encoding
+          ? "Clear the queue? This stops the video that's encoding. Your original files stay where they are."
+          : "Clear the queue? Your video files stay where they are.",
+        { confirmLabel: "Clear queue", danger: true },
       );
       if (!ok) {
         return;
       }
-      void resetToHome();
-      return;
     }
-    dismissPreview();
+    await resetToHome();
   }
 
   async function cancelAll() {
+    const { ok } = await askConfirm(
+      "Cancel every video that hasn't finished yet?",
+      { confirmLabel: "Cancel all", cancelLabel: "Keep going", danger: true },
+    );
+    if (!ok) {
+      return;
+    }
     try {
       await invoke("cancel_all_jobs");
       setJobs(await invoke<CompressionJob[]>("list_jobs"));
     } catch (err) {
       setError(typeof err === "string" ? err : "cancel all failed");
     }
-  }
-
-  /** Same confirm as Home whenever anything is still in the queue. */
-  async function closePreview() {
-    if (jobsRef.current.length > 0) {
-      const { ok } = await askConfirm(
-        "Clear the queue and go home? This cancels running jobs.",
-        { confirmLabel: "Clear & go home", danger: true },
-      );
-      if (!ok) {
-        return;
-      }
-      void resetToHome();
-      return;
-    }
-    dismissPreview();
   }
 
   function dismissPreview() {
@@ -1669,8 +1649,35 @@ function App() {
       );
     }
 
+    // A button reached with Tab keeps its own Space/Enter; after a mouse click
+    // Space still plays/pauses. :focus-visible can't tell these apart because it
+    // turns on for a clicked button as soon as any key goes down.
+    let tabbing = false;
+    function onPointerDown() {
+      tabbing = false;
+    }
+    function isKeyboardFocusedButton(el: EventTarget | null) {
+      return tabbing && el instanceof HTMLButtonElement;
+    }
+
     function onKey(e: KeyboardEvent) {
+      if (e.code === "Tab") {
+        tabbing = true;
+      }
+      if (confirmOpenRef.current) {
+        if (e.code === "Escape") {
+          e.preventDefault();
+          closeConfirm(false);
+        }
+        return;
+      }
       if (isTypingTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+      if (
+        (e.code === "Space" || e.code === "Enter") &&
+        isKeyboardFocusedButton(e.target)
+      ) {
         return;
       }
       if (e.code === "Escape") {
@@ -1684,7 +1691,7 @@ function App() {
           const now = performance.now();
           if (now - lastEscRef.current < 500) {
             lastEscRef.current = 0;
-            void closePreview();
+            void goHome();
           } else {
             lastEscRef.current = now;
           }
@@ -1750,7 +1757,11 @@ function App() {
     }
 
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+    };
   }, []);
 
   async function reveal(path: string) {
@@ -1903,9 +1914,16 @@ function App() {
     (trimStart > 0.05 || trimEnd < media.duration_seconds - 0.05);
   const directLabel =
     hasTrim && muteAudio ? "Trim & mute" : hasTrim ? "Trim only" : "Mute only";
-  const directButtonLabel = editingJobId
-    ? `Update as ${directLabel.toLowerCase()}`
-    : directLabel;
+  const draftJobs = jobs.filter((j) => j.status === "draft");
+  // Each draft keeps its own output mode; the open one follows the checkbox.
+  const willReplace =
+    replaceOriginals ||
+    draftJobs.some(
+      (j) => j.id !== editingJobId && j.output_mode === "replace",
+    );
+  const compressLabel = `${draftJobs.length > 1 ? "Compress all" : "Compress"}${
+    willReplace ? " & replace" : ""
+  }`;
   const directTitle = hasTrim
     ? muteAudio
       ? "Cut to the handles and drop the audio. Does not squeeze to a target size."
@@ -1925,17 +1943,17 @@ function App() {
       j.status === "queued" ||
       j.status === "running",
   );
+  const hasPending = jobs.some(
+    (j) => j.status === "queued" || j.status === "running",
+  );
   const isHome = !media && jobs.length === 0;
-  const keepSeconds = media ? Math.max(0, trimEnd - trimStart) : 0;
-  const outputExt = media ? outputExtFor(media.path) : "";
   const estimateBytes = planPreview?.target_size_bytes ?? mbToBytes(targetSizeMb);
-  const estimateBitrate = formatBitrate(planPreview?.video_bitrate_bps);
-  const savingPct =
-    media && media.size_bytes > 0
-      ? Math.round((1 - estimateBytes / media.size_bytes) * 100)
-      : null;
   const estimateLargerThanSource =
     !!media && estimateBytes > media.size_bytes;
+  // One already-small clip shouldn't stop the rest of the batch from starting.
+  const compressBlocked =
+    estimateLargerThanSource &&
+    !(editingJobId && draftJobs.some((j) => j.id !== editingJobId));
   const dragTooltipTime =
     scrubDrag === "start"
       ? trimStart
@@ -1954,13 +1972,17 @@ function App() {
             job.status === "queued" ||
             job.status === "draft"),
       ) ??
-      jobs.find(
+      [...jobs].reverse().find(
         (job) =>
           sameMediaPath(job.input_path, media.path) &&
           (job.status === "succeeded" || job.status === "failed"),
       );
-  const mediaJobProgress =
-    mediaJob && liveProgress?.job_id === mediaJob.id ? liveProgress : null;
+  const finishing = !!mediaJob && mediaJob.id === finishingId;
+  const encoding = mediaJob?.status === "running" || finishing;
+  const doneJob =
+    mediaJob?.status === "succeeded" && !finishing && draftJobs.length === 0
+      ? mediaJob
+      : null;
   // Navigate by job id so path-format mismatches can't reopen the same clip.
   const playlistJobs = (() => {
     const seen = new Set<string>();
@@ -2014,13 +2036,327 @@ function App() {
     }
   }
 
+  const queuePanel = jobs.length > 0 ? (
+        <section className="queue" aria-label="Compression queue">
+          <div className="queue-header">
+            <h2>
+              Queue <span className="queue-count">({jobs.length})</span>
+            </h2>
+            <div className="row queue-toolbar">
+              <button
+                type="button"
+                className="ghost queue-tool"
+                onClick={() => void pickVideos()}
+                disabled={busy}
+              >
+                Add videos
+              </button>
+              {hasPending && (
+                <button
+                  type="button"
+                  className="ghost danger-ghost queue-tool"
+                  onClick={() => void cancelAll()}
+                >
+                  Cancel all
+                </button>
+              )}
+              {hasFinished && hasActive && (
+                <button
+                  type="button"
+                  className="ghost queue-tool"
+                  onClick={() => void clearFinished()}
+                >
+                  Clear finished
+                </button>
+              )}
+              <button
+                type="button"
+                className="ghost danger-ghost queue-tool"
+                onClick={() => void goHome()}
+                disabled={busy}
+              >
+                Clear queue
+              </button>
+            </div>
+          </div>
+          <ul>
+            {jobs.map((job) => {
+              const progress =
+                liveProgress?.job_id === job.id ? liveProgress : null;
+              const eta =
+                progress && job.status === "running"
+                  ? formatEta(progress.elapsed_seconds, progress.percentage)
+                  : null;
+              const displayName = jobDisplayName(job);
+              const metaLine = queueMetaSummary(job);
+              const chipLabel =
+                job.skipped && job.status === "succeeded"
+                  ? "Skipped"
+                  : job.status === "running"
+                    ? `Encoding ${Math.round(job.progress_percent)}%`
+                    : statusLabel(job.status);
+              return (
+                <li
+                  key={job.id}
+                  className={`queue-item status-${job.status}${
+                    job.id === (editingJobId ?? mediaJob?.id) ? " is-open" : ""
+                  }`}
+                >
+                  <div className="queue-top">
+                    <button
+                      type="button"
+                      className="queue-title"
+                      onClick={() => void openJobInTrim(job)}
+                      disabled={busy}
+                      title={displayName}
+                    >
+                      {/* Recordings often differ only at the end, so keep it. */}
+                      <span className="queue-title-head">
+                        {displayName.slice(0, -NAME_TAIL)}
+                      </span>
+                      <span className="queue-title-tail">
+                        {displayName.slice(-NAME_TAIL)}
+                      </span>
+                    </button>
+                    <div className="queue-top-actions">
+                      <span
+                        className={`status-chip status-chip-${job.status}${
+                          job.skipped && job.status === "succeeded"
+                            ? " is-skipped"
+                            : ""
+                        }`}
+                      >
+                        {/* The main button has it when this clip is open. */}
+                        {(job.status === "running" || job.id === finishingId) &&
+                          job.id !== mediaJob?.id && (
+                            <SqueezeMark
+                              progress={job.progress_percent}
+                              finishing={job.id === finishingId}
+                            />
+                          )}
+                        {chipLabel}
+                      </span>
+                      {(job.status === "draft" ||
+                        job.status === "queued" ||
+                        job.status === "running") && (
+                        <button
+                          type="button"
+                          className="icon-btn ghost queue-remove"
+                          onClick={() => cancel(job.id)}
+                          aria-label={
+                            job.status === "draft"
+                              ? "Remove from queue"
+                              : "Cancel job"
+                          }
+                          title={job.status === "draft" ? "Remove" : "Cancel"}
+                        >
+                          <IconClose />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {metaLine ? (
+                    <p className="queue-meta-line">{metaLine}</p>
+                  ) : null}
+                  {job.status === "running" && (
+                    <div
+                      className="bar"
+                      role="progressbar"
+                      aria-valuenow={Math.round(job.progress_percent)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className="bar-fill"
+                        style={{
+                          transform: `scaleX(${Math.min(100, Math.max(0, job.progress_percent)) / 100})`,
+                        }}
+                      />
+                    </div>
+                  )}
+                  {(progress || eta || job.error || job.note) && (
+                    <div className="queue-meta-extra">
+                      {progress && job.status === "running" && (
+                        <span>
+                          {formatDuration(progress.elapsed_seconds)} /{" "}
+                          {formatDuration(progress.duration_seconds)}
+                        </span>
+                      )}
+                      {eta && <span>{eta}</span>}
+                      {job.error && (
+                        <span
+                          className={
+                            job.error.includes("after retry")
+                              ? "error size-over"
+                              : "error"
+                          }
+                        >
+                          {job.error}
+                        </span>
+                      )}
+                      {job.note && <span className="job-note">{job.note}</span>}
+                    </div>
+                  )}
+                  {(job.status === "failed" ||
+                    job.status === "cancelled" ||
+                    (job.output_path && job.status === "succeeded")) && (
+                    <div className="row queue-actions">
+                      {(job.status === "failed" ||
+                        job.status === "cancelled") && (
+                        <button
+                          type="button"
+                          className="ghost"
+                          onClick={() => retry(job.id)}
+                        >
+                          Retry
+                        </button>
+                      )}
+                      {job.output_path && job.status === "succeeded" && (
+                        <>
+                          {job.id !== doneJob?.id && (
+                            <button
+                              type="button"
+                              className="ghost"
+                              onClick={() => reveal(job.output_path!)}
+                            >
+                              {job.skipped ? "Show original" : "Show in Explorer"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="ghost"
+                            onClick={() => {
+                              void navigator.clipboard
+                                .writeText(job.output_path!)
+                                .catch(() => {
+                                  setError("couldnt copy path");
+                                });
+                            }}
+                          >
+                            Copy path
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+  ) : null;
+
+  const exportButtons = (
+                  <div className="export-primary-row">
+                    {doneJob ? (
+                      <>
+                        {doneJob.output_path && (
+                          <button
+                            type="button"
+                            className="primary action-primary"
+                            onClick={() => void reveal(doneJob.output_path!)}
+                          >
+                            Show in Explorer
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ghost action-secondary"
+                          onClick={() => void enqueueCurrent("squeeze")}
+                          disabled={busy || !!planPreview?.squeeze_blocked}
+                        >
+                          {replaceOriginals ? "Redo & replace" : "Redo"}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                    {compressBlocked && !encoding ? (
+                      <div
+                        className="action-primary action-blocked"
+                        role="status"
+                        aria-disabled="true"
+                        title="Lower the target size below the source file to compress"
+                      >
+                        <span className="action-primary-label">
+                          Already under target
+                        </span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`primary action-primary${
+                          mediaJob?.status === "running" ? " is-busy" : ""
+                        }`}
+                        onClick={() => {
+                          if (!finishing) {
+                            void enqueueCurrent("squeeze");
+                          }
+                        }}
+                        disabled={
+                          busy ||
+                          (!editingJobId && !!planPreview?.squeeze_blocked)
+                        }
+                        title={
+                          editingJobId
+                            ? "Update this queued job"
+                            : planPreview?.squeeze_blocked
+                              ? "Choose a larger target or lower quality"
+                              : "Re-encode to the target size (exact trim)"
+                        }
+                      >
+                        <span className="action-primary-label">
+                          {encoding && mediaJob && (
+                            <SqueezeMark
+                              key={mediaJob.id}
+                              progress={mediaJob.progress_percent}
+                              finishing={finishing}
+                            />
+                          )}
+                          {finishing
+                            ? "Done"
+                            : planPreview?.squeeze_blocked && !editingJobId
+                            ? "Target too small"
+                            : mediaJob?.status === "running"
+                              ? `Encoding ${Math.round(mediaJob.progress_percent)}%`
+                              : editingJobId && mediaJob?.status === "queued"
+                                ? "Update queue"
+                                : compressLabel}
+                        </span>
+                        {mediaJob?.status === "running" && (
+                          <span
+                            className="action-progress"
+                            style={{
+                              width: `${Math.min(100, Math.max(0, mediaJob.progress_percent))}%`,
+                            }}
+                          />
+                        )}
+                      </button>
+                    )}
+                    {(hasTrim || muteAudio) && (
+                    <button
+                      type="button"
+                      className="ghost action-secondary"
+                      onClick={() => void enqueueCurrent("trim")}
+                      disabled={busy}
+                      title={directTitle}
+                    >
+                      {directLabel}
+                    </button>
+                    )}
+                      </>
+                    )}
+                  </div>
+  );
+
+  const stage = media != null && !previewExpanded;
+
   return (
     <div
       className={`app-shell${dragging ? " dragging" : ""}${
         isHome ? " is-home" : " is-work"
       }${maximized ? " is-maximized" : ""}${
-        workbench ? " is-workbench" : ""
-      }${previewExpanded && media ? " is-fullscreen-preview" : ""}`}
+        workbench || stage ? " is-workbench" : ""
+      }${stage ? " is-stage" : ""}${previewExpanded && media ? " is-fullscreen-preview" : ""}`}
     >
       {isHome && <div className="ambiance" aria-hidden="true" />}
       <div className="titlebar" data-tauri-drag-region>
@@ -2105,7 +2441,10 @@ function App() {
         </button>
       </div>
 
-      <main className={`container${isHome ? " is-home" : ""}`}>
+      <main
+        className={`container${isHome ? " is-home" : ""}`}
+        inert={confirmDialog != null}
+      >
         {isHome ? (
           <section className="home" aria-label="Start">
             <div className="home-brand">
@@ -2215,6 +2554,7 @@ function App() {
             onMouseMove={bumpChrome}
             onPointerDown={bumpChrome}
           >
+            {stage && <VideoGlow videoRef={videoRef} src={previewSrc} />}
             <div className="preview-main">
               <div className="preview-stage">
                 <video
@@ -2225,7 +2565,13 @@ function App() {
                   onTimeUpdate={onTimeUpdate}
                   onPause={() => setPlaying(false)}
                   onPlay={() => setPlaying(true)}
-                  onClick={togglePlay}
+                  onClick={() => {
+                    if (stage && stagePanel !== "none") {
+                      setStagePanel("none");
+                    } else {
+                      togglePlay();
+                    }
+                  }}
                 />
               </div>
 
@@ -2239,9 +2585,7 @@ function App() {
                     {formatTimecode(currentTime)}
                   </span>
                   <div
-                    className={`scrub${scrubDrag ? " scrub-active" : ""}${
-                      filmstripFrames.length > 0 ? " has-filmstrip" : ""
-                    }${filmstripLoading ? " is-loading" : ""}`}
+                    className={`scrub${scrubDrag ? " scrub-active" : ""}`}
                     ref={scrubRef}
                     onPointerDown={(e) => {
                       if (
@@ -2263,29 +2607,6 @@ function App() {
                     aria-valuetext={formatTimecode(currentTime)}
                     tabIndex={0}
                   >
-                    {(filmstripLoading || filmstripFrames.length > 0) && (
-                      <div
-                        className={`filmstrip${
-                          filmstripLoading && filmstripFrames.length === 0
-                            ? " filmstrip-placeholder is-loading"
-                            : ""
-                        }`}
-                        aria-hidden="true"
-                      >
-                        {filmstripFrames.length > 0
-                          ? filmstripFrames.map((src, index) => (
-                              <img
-                                key={`${index}-${src.slice(0, 24)}`}
-                                src={src}
-                                alt=""
-                                draggable={false}
-                              />
-                            ))
-                          : Array.from({ length: 12 }, (_, index) => (
-                              <span key={index} className="filmstrip-bone" />
-                            ))}
-                      </div>
-                    )}
                     <div className="scrub-track" aria-hidden="true" />
                     <div
                       className="scrub-dim left"
@@ -2464,16 +2785,82 @@ function App() {
                   </div>
                 </div>
 
+                {stage && (
+                  <div className="stage-row">
+                    <SizeSqueezer
+                      key={media.path}
+                      sourceBytes={media.size_bytes}
+                      seconds={Math.max(0.1, trimEnd - trimStart)}
+                      maxHeight={Math.min(
+                        media.height ?? 1080,
+                        fitPreset === "720p"
+                          ? 720
+                          : fitPreset === "1080p"
+                            ? 1080
+                            : Infinity,
+                      )}
+                      presets={TARGET_PRESETS}
+                      value={targetSizeMb}
+                      onChange={(mb) => {
+                        setTargetSizeMb(mb);
+                        setTargetCustom(!isTargetPreset(mb));
+                      }}
+                      locked={busy || encoding}
+                      blocked={!!planPreview?.squeeze_blocked}
+                      resultLabel={
+                        doneJob?.output_size_bytes != null &&
+                        doneJob.settings.target_size_bytes ===
+                          mbToBytes(targetSizeMb)
+                          ? formatSize(doneJob.output_size_bytes)
+                          : null
+                      }
+                    />
+                    {(["settings", "queue"] as const).map((panel) =>
+                      panel === "queue" && jobs.length === 0 ? null : (
+                        <button
+                          key={panel}
+                          type="button"
+                          className="stage-tool"
+                          aria-label={panel === "queue" ? "Queue" : "Settings"}
+                          title={panel === "queue" ? "Queue" : "Settings"}
+                          aria-expanded={stagePanel === panel}
+                          onClick={() =>
+                            setStagePanel((was) =>
+                              was === panel ? "none" : panel,
+                            )
+                          }
+                        >
+                          {panel === "queue" ? (
+                            <>
+                              <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M4 7h16M4 12h16M4 17h10" />
+                              </svg>
+                              <span className="stage-count">{jobs.length}</span>
+                            </>
+                          ) : (
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                              <path d="M4 8h9M19 8h1M4 16h1M11 16h9" />
+                              <circle cx="16" cy="8" r="2.6" />
+                              <circle cx="8" cy="16" r="2.6" />
+                            </svg>
+                          )}
+                        </button>
+                      ),
+                    )}
+                    {exportButtons}
+                  </div>
+                )}
+
                 {previewExpanded && (
                   <div className="row cinema-actions">
-                    {estimateLargerThanSource ? (
+                    {compressBlocked ? (
                       <div
                         className="action-primary action-blocked"
                         role="status"
                         aria-disabled="true"
                       >
                         <span className="action-primary-label">
-                          Target larger than source
+                          Already under target
                         </span>
                       </div>
                     ) : (
@@ -2488,9 +2875,7 @@ function App() {
                       >
                         {editingJobId && mediaJob?.status === "queued"
                           ? "Update queue"
-                          : jobs.filter((j) => j.status === "draft").length > 1
-                            ? "Compress all"
-                            : "Compress"}
+                          : compressLabel}
                       </button>
                     )}
                     <button
@@ -2500,7 +2885,7 @@ function App() {
                       disabled={busy || (!hasTrim && !muteAudio)}
                       title={directTitle}
                     >
-                      {directButtonLabel}
+                      {directLabel}
                     </button>
                   </div>
                 )}
@@ -2508,12 +2893,19 @@ function App() {
             </div>
 
             {!previewExpanded && (
-              <aside className="preview-sidebar" aria-label="Export settings">
+              <aside
+                className="preview-sidebar"
+                aria-label={
+                  stage && stagePanel === "queue" ? "Queue" : "Export settings"
+                }
+                data-panel={stage ? stagePanel : undefined}
+              >
+                {jobs.length === 0 && (
                 <div className="sidebar-top">
                   <button
                     type="button"
                     className="icon-btn ghost"
-                    onClick={() => void closePreview()}
+                    onClick={() => dismissPreview()}
                     disabled={busy}
                     aria-label="Close preview"
                     title="Close preview"
@@ -2521,31 +2913,70 @@ function App() {
                     <IconClose />
                   </button>
                 </div>
+                )}
                 <div className="sidebar-scroll">
                 <section className="sidebar-block">
-                  <label className="rename-field">
-                    <span className="control-label" id="output-label">
-                      Output filename
+                  <div className="control-section">
+                    <span className="control-label" id="target-label">
+                      Target size
                     </span>
-                    <div className="filename-input">
-                      <input
-                        type="text"
-                        value={outputName}
-                        onChange={(e) => setOutputName(e.target.value)}
-                        spellCheck={false}
-                        autoComplete="off"
-                        aria-labelledby="output-label"
-                      />
-                      {outputExt && (
-                        <span className="filename-ext" title={outputExt}>
-                          {outputExt}
-                        </span>
-                      )}
+                    <div
+                      className="segment target-segment"
+                      role="radiogroup"
+                      aria-labelledby="target-label"
+                    >
+                      {TARGET_PRESETS.map((mb) => (
+                        <button
+                          key={mb}
+                          type="button"
+                          role="radio"
+                          className={`segment-item${targetPresetActive && targetSizeMb === mb ? " is-selected" : ""}`}
+                          aria-checked={targetPresetActive && targetSizeMb === mb}
+                          onClick={() => {
+                            setTargetCustom(false);
+                            setTargetSizeMb(mb);
+                          }}
+                          disabled={busy}
+                        >
+                          {mb} MB
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        role="radio"
+                        className={`segment-item${targetCustom ? " is-selected" : ""}`}
+                        aria-checked={targetCustom}
+                        onClick={() => setTargetCustom(true)}
+                        disabled={busy}
+                      >
+                        Custom
+                      </button>
                     </div>
-                  </label>
-                </section>
-
-                <section className="sidebar-block">
+                    {targetCustom && (
+                      <label className="target-custom">
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={2048}
+                          step={1}
+                          value={targetSizeMb}
+                          onChange={(e) => {
+                            const next = Number(e.target.value);
+                            if (!Number.isFinite(next)) {
+                              return;
+                            }
+                            setTargetSizeMb(
+                              Math.min(2048, Math.max(1, Math.round(next))),
+                            );
+                          }}
+                          disabled={busy}
+                          aria-label="Custom target size in megabytes"
+                        />
+                        <span>MB</span>
+                      </label>
+                    )}
+                  </div>
                   <div className="controls-grid">
                     <div className="control-section">
                       <span className="control-label" id="resolution-label">
@@ -2609,68 +3040,6 @@ function App() {
                       </div>
                     </div>
                   </div>
-
-                  <div className="control-section">
-                    <span className="control-label" id="target-label">
-                      Target size
-                    </span>
-                    <div
-                      className="segment target-segment"
-                      role="radiogroup"
-                      aria-labelledby="target-label"
-                    >
-                      {TARGET_PRESETS.map((mb) => (
-                        <button
-                          key={mb}
-                          type="button"
-                          role="radio"
-                          className={`segment-item${targetPresetActive && targetSizeMb === mb ? " is-selected" : ""}`}
-                          aria-checked={targetPresetActive && targetSizeMb === mb}
-                          onClick={() => {
-                            setTargetCustom(false);
-                            setTargetSizeMb(mb);
-                          }}
-                          disabled={busy}
-                        >
-                          {mb} MB
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        role="radio"
-                        className={`segment-item${targetCustom ? " is-selected" : ""}`}
-                        aria-checked={targetCustom}
-                        onClick={() => setTargetCustom(true)}
-                        disabled={busy}
-                      >
-                        Custom
-                      </button>
-                    </div>
-                    {targetCustom && (
-                      <label className="target-custom">
-                        <input
-                          type="number"
-                          inputMode="numeric"
-                          min={1}
-                          max={2048}
-                          step={1}
-                          value={targetSizeMb}
-                          onChange={(e) => {
-                            const next = Number(e.target.value);
-                            if (!Number.isFinite(next)) {
-                              return;
-                            }
-                            setTargetSizeMb(
-                              Math.min(2048, Math.max(1, Math.round(next))),
-                            );
-                          }}
-                          disabled={busy}
-                          aria-label="Custom target size in megabytes"
-                        />
-                        <span>MB</span>
-                      </label>
-                    )}
-                  </div>
                 </section>
 
                 <section className="sidebar-block">
@@ -2694,14 +3063,34 @@ function App() {
                       />
                       Mute audio
                     </label>
+                    <label className="replace-check">
+                      <input
+                        type="checkbox"
+                        checked={keepOverTarget}
+                        onChange={(e) => setKeepOverTarget(e.target.checked)}
+                      />
+                      Keep if over target
+                    </label>
                   </div>
-                  <p
-                    className={`replace-hint${replaceOriginals ? "" : " is-hidden"}`}
-                    role="status"
-                    aria-hidden={!replaceOriginals}
-                  >
-                    Source files will be overwritten after a successful encode.
-                  </p>
+                </section>
+
+                <section className="sidebar-block">
+                  <label className="rename-field">
+                    <span className="control-label" id="output-label">
+                      Filename
+                    </span>
+                    <div className="filename-input">
+                      <input
+                        type="text"
+                        value={outputName}
+                        onChange={(e) => setOutputName(e.target.value)}
+                        spellCheck={false}
+                        autoComplete="off"
+                        aria-labelledby="output-label"
+                      />
+                      <span className="filename-ext">.mp4</span>
+                    </div>
+                  </label>
                 </section>
 
                 {(planPreview?.squeeze_blocked ||
@@ -2749,335 +3138,16 @@ function App() {
                   </div>
                 )}
 
-                {mediaJob && mediaJob.status === "running" && (
-                  <div className="job-status-inline" role="status">
-                    <div className="job-status-top">
-                      <span className="status-chip is-encoding">
-                        Encoding {Math.round(mediaJob.progress_percent)}%
-                      </span>
-                      {mediaJobProgress && (
-                        <span className="job-status-eta">
-                          {formatEta(
-                            mediaJobProgress.elapsed_seconds,
-                            mediaJobProgress.percentage,
-                          ) ?? ""}
-                        </span>
-                      )}
-                    </div>
-                    <div
-                      className="bar"
-                      role="progressbar"
-                      aria-valuenow={Math.round(mediaJob.progress_percent)}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                    >
-                      <div
-                        className="bar-fill"
-                        style={{
-                          transform: `scaleX(${Math.min(100, Math.max(0, mediaJob.progress_percent)) / 100})`,
-                        }}
-                      />
-                    </div>
-                  </div>
-                )}
+                {queuePanel}
                 </div>
 
-                <div className="export-actions">
-                  <div
-                    className={`estimate-summary${
-                      planPreview?.squeeze_blocked || estimateLargerThanSource
-                        ? " is-blocked"
-                        : ""
-                    }`}
-                    role="status"
-                  >
-                    <p className="estimate-line-primary">
-                      <span>{formatSize(media.size_bytes)}</span>
-                      <span className="estimate-arrow" aria-hidden="true">
-                        →
-                      </span>
-                      <span>{formatSize(estimateBytes)}</span>
-                      {savingPct != null && (
-                        <span
-                          className={`estimate-delta${
-                            savingPct < 0 ? " is-worse" : ""
-                          }`}
-                        >
-                          {savingPct >= 0
-                            ? `−${savingPct}%`
-                            : `+${Math.abs(savingPct)}%`}
-                        </span>
-                      )}
-                    </p>
-                    <p className="estimate-line-secondary">
-                      {resolutionShortLabel(media.height, media.width)} →{" "}
-                      {targetResolutionLabel(fitPreset, media)} ·{" "}
-                      {formatDuration(keepSeconds)}
-                      {estimateBitrate ? ` · ~${estimateBitrate}` : ""}
-                    </p>
-                  </div>
-                  <div className="export-primary-row">
-                    {estimateLargerThanSource ? (
-                      <div
-                        className="action-primary action-blocked"
-                        role="status"
-                        aria-disabled="true"
-                        title="Lower the target size below the source file to compress"
-                      >
-                        <span className="action-primary-label">
-                          Target larger than source
-                        </span>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className={`primary action-primary${
-                          mediaJob?.status === "running" ? " is-busy" : ""
-                        }`}
-                        onClick={() => void enqueueCurrent("squeeze")}
-                        disabled={
-                          busy ||
-                          (!editingJobId && !!planPreview?.squeeze_blocked)
-                        }
-                        title={
-                          editingJobId
-                            ? "Update this queued job"
-                            : planPreview?.squeeze_blocked
-                              ? "Choose a larger target or lower quality"
-                              : "Re-encode to the target size (exact trim)"
-                        }
-                      >
-                        <span className="action-primary-label">
-                          {planPreview?.squeeze_blocked && !editingJobId
-                            ? "Target too small"
-                            : mediaJob?.status === "running"
-                              ? `Encoding ${Math.round(mediaJob.progress_percent)}%`
-                              : editingJobId && mediaJob?.status === "queued"
-                                ? "Update queue"
-                                : jobs.filter((j) => j.status === "draft")
-                                      .length > 1
-                                  ? "Compress all"
-                                  : "Compress"}
-                        </span>
-                        {mediaJob?.status === "running" && (
-                          <span
-                            className="action-progress"
-                            style={{
-                              transform: `scaleX(${Math.min(100, Math.max(0, mediaJob.progress_percent)) / 100})`,
-                            }}
-                          />
-                        )}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="ghost action-secondary"
-                      onClick={() => void enqueueCurrent("trim")}
-                      disabled={busy || (!hasTrim && !muteAudio)}
-                      title={directTitle}
-                    >
-                      {directButtonLabel}
-                    </button>
-                  </div>
-                </div>
               </aside>
             )}
           </div>
         </section>
       )}
 
-      {jobs.length > 0 && (
-        <section className="queue" aria-label="Compression queue">
-          <div className="queue-header">
-            <div className="row queue-toolbar">
-              <button
-                type="button"
-                className="ghost"
-                onClick={() => void pickVideos()}
-                disabled={busy}
-              >
-                Add videos
-              </button>
-              {hasActive && (
-                <button
-                  type="button"
-                  className="ghost danger-ghost"
-                  onClick={cancelAll}
-                >
-                  Cancel all
-                </button>
-              )}
-              {hasFinished && (
-                <button
-                  type="button"
-                  className="ghost"
-                  onClick={() => void clearFinished()}
-                >
-                  Clear finished
-                </button>
-              )}
-            </div>
-            <div className="queue-heading">
-              <button
-                type="button"
-                className="icon-btn ghost"
-                onClick={() => void goHome()}
-                disabled={busy}
-                aria-label="Clear queue and go home"
-                title="Clear queue and go home"
-              >
-                <IconBack />
-              </button>
-              <h2>
-                Queue <span className="queue-count">({jobs.length})</span>
-              </h2>
-            </div>
-          </div>
-          <ul>
-            {jobs.map((job) => {
-              const progress =
-                liveProgress?.job_id === job.id ? liveProgress : null;
-              const eta =
-                progress && job.status === "running"
-                  ? formatEta(progress.elapsed_seconds, progress.percentage)
-                  : null;
-              const displayName = jobDisplayName(job);
-              const metaLine = queueMetaSummary(job);
-              const chipLabel =
-                job.skipped && job.status === "succeeded"
-                  ? "Skipped"
-                  : job.status === "running"
-                    ? `Encoding ${Math.round(job.progress_percent)}%`
-                    : statusLabel(job.status);
-              return (
-                <li key={job.id} className={`queue-item status-${job.status}`}>
-                  <div className="queue-top">
-                    <button
-                      type="button"
-                      className="queue-title"
-                      onClick={() => void openJobInTrim(job)}
-                      disabled={busy}
-                      title={displayName}
-                    >
-                      {displayName}
-                    </button>
-                    <div className="queue-top-actions">
-                      <span
-                        className={`status-chip status-chip-${job.status}${
-                          job.skipped && job.status === "succeeded"
-                            ? " is-skipped"
-                            : ""
-                        }`}
-                      >
-                        {chipLabel}
-                      </span>
-                      {(job.status === "draft" ||
-                        job.status === "queued" ||
-                        job.status === "running") && (
-                        <button
-                          type="button"
-                          className="icon-btn ghost queue-remove"
-                          onClick={() => cancel(job.id)}
-                          aria-label={
-                            job.status === "draft"
-                              ? "Remove from queue"
-                              : "Cancel job"
-                          }
-                          title={job.status === "draft" ? "Remove" : "Cancel"}
-                        >
-                          <IconClose />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {metaLine ? (
-                    <p className="queue-meta-line">{metaLine}</p>
-                  ) : null}
-                  {job.status === "running" && (
-                    <div
-                      className="bar"
-                      role="progressbar"
-                      aria-valuenow={Math.round(job.progress_percent)}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                    >
-                      <div
-                        className="bar-fill"
-                        style={{
-                          transform: `scaleX(${Math.min(100, Math.max(0, job.progress_percent)) / 100})`,
-                        }}
-                      />
-                    </div>
-                  )}
-                  {(progress || eta || job.error || job.note) && (
-                    <div className="queue-meta-extra">
-                      {progress && job.status === "running" && (
-                        <span>
-                          {formatDuration(progress.elapsed_seconds)} /{" "}
-                          {formatDuration(progress.duration_seconds)}
-                        </span>
-                      )}
-                      {eta && <span>{eta}</span>}
-                      {job.error && (
-                        <span
-                          className={
-                            job.error.includes("after retry")
-                              ? "error size-over"
-                              : "error"
-                          }
-                        >
-                          {job.error}
-                        </span>
-                      )}
-                      {job.note && <span className="job-note">{job.note}</span>}
-                    </div>
-                  )}
-                  {(job.status === "failed" ||
-                    job.status === "cancelled" ||
-                    (job.output_path && job.status === "succeeded")) && (
-                    <div className="row queue-actions">
-                      {(job.status === "failed" ||
-                        job.status === "cancelled") && (
-                        <button
-                          type="button"
-                          className="ghost"
-                          onClick={() => retry(job.id)}
-                        >
-                          Retry
-                        </button>
-                      )}
-                      {job.output_path && job.status === "succeeded" && (
-                        <>
-                          <button
-                            type="button"
-                            className="ghost"
-                            onClick={() => reveal(job.output_path!)}
-                          >
-                            {job.skipped ? "Show original" : "Show in Explorer"}
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost"
-                            onClick={() => {
-                              void navigator.clipboard
-                                .writeText(job.output_path!)
-                                .catch(() => {
-                                  setError("couldnt copy path");
-                                });
-                            }}
-                          >
-                            Copy path
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      )}
+      {!media && queuePanel}
     </main>
 
       {confirmDialog && (
@@ -3111,14 +3181,15 @@ function App() {
                 type="button"
                 className="secondary"
                 onClick={() => closeConfirm(false)}
+                autoFocus={confirmDialog.danger}
               >
-                Cancel
+                {confirmDialog.cancelLabel ?? "Cancel"}
               </button>
               <button
                 type="button"
                 className={confirmDialog.danger ? "danger" : "primary"}
                 onClick={() => closeConfirm(true)}
-                autoFocus
+                autoFocus={!confirmDialog.danger}
               >
                 {confirmDialog.confirmLabel ?? "OK"}
               </button>

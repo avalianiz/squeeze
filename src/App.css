@@ -89,17 +89,9 @@ body {
   overflow: hidden;
 }
 
-/* Keep wheel/trackpad scroll; hide every scrollbar chrome */
 * {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-*::-webkit-scrollbar {
-  width: 0;
-  height: 0;
-  display: none;
-  background: transparent;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(236, 239, 244, 0.22) transparent;
 }
 
 .app-shell {
@@ -165,7 +157,7 @@ body {
 }
 
 .app-shell.is-workbench.is-work
-  button:not(.win-btn):not(.scrub-handle):not(.preview-back):not(.transport-icon-btn):not(.transport-btn):not(.icon-btn):not(.segment-item):not(.queue-title):not(.update-later):not(.update-install) {
+  button:not(.win-btn):not(.scrub-handle):not(.preview-back):not(.transport-icon-btn):not(.transport-btn):not(.icon-btn):not(.segment-item):not(.queue-title):not(.queue-tool):not(.update-later):not(.update-install) {
   min-height: var(--control-h);
   font-size: 0.95rem;
   padding-inline: 1.1em;
@@ -210,7 +202,7 @@ body {
 
 .app-shell.is-workbench .preview-stage {
   flex: unset;
-  min-height: 12rem;
+  min-height: 0;
   height: 100%;
   max-height: none;
 }
@@ -268,90 +260,13 @@ body {
   height: 1.85rem;
 }
 
-.app-shell.is-workbench .scrub.has-filmstrip,
-.app-shell.is-workbench .scrub.is-loading {
-  height: 3.25rem;
-}
-
 .app-shell.is-workbench .queue-item {
   padding: 1rem 1.05rem;
 }
 
-/* Wide workbench: chrome on auto rows, preview+queue on the stretching row.
-   Without an explicit grid-row on preview/queue, they sit in row 1 and the
-   trailing 1fr row stays empty — that was the huge black gap at the bottom. */
-@media (min-width: 1280px) {
-  .app-shell.is-workbench.is-work .container:has(.preview):has(.queue) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(16rem, 20rem);
-    grid-template-rows: auto auto auto minmax(0, 1fr);
-    align-content: stretch;
-    column-gap: clamp(0.75rem, 1.2vw, 1.15rem);
-    row-gap: 0;
-    max-width: none;
-    width: 100%;
-    height: 100%;
-    min-height: 0;
-    overflow: hidden;
-  }
-
-  .app-shell.is-workbench.is-work .toolbar,
-  .app-shell.is-workbench.is-work .error-banner,
-  .app-shell.is-workbench.is-work .drop-overlay,
-  .app-shell.is-workbench.is-work .work-links {
-    grid-column: 1 / -1;
-  }
-
-  .app-shell.is-workbench.is-work .preview {
-    grid-column: 1;
-    grid-row: 4;
-    margin-bottom: 0;
-    min-height: 0;
-    height: 100%;
-  }
-
-  .app-shell.is-workbench.is-work .queue {
-    grid-column: 2;
-    grid-row: 4;
-    align-self: stretch;
-    min-height: 0;
-    height: 100%;
-    max-height: none;
-    overflow: auto;
-  }
-
-  .app-shell.is-workbench.is-work
-    .container:has(.preview):has(.queue)
-    .preview-workbench {
-    grid-template-columns: minmax(0, 1fr) minmax(18rem, 22rem);
-    height: 100%;
-    min-height: 0;
-    overflow: hidden;
-  }
-
-  .app-shell.is-workbench.is-work
-    .container:has(.preview):has(.queue)
-    .preview-sidebar {
-    width: auto;
-    max-width: none;
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  .app-shell.is-workbench.is-work
-    .container:has(.preview):has(.queue)
-    .sidebar-scroll {
-    overflow-x: hidden;
-  }
-
-  /* With the queue column taking space, keep settings stacked so
-     resolution/framerate segments don't force horizontal overflow. */
-  .app-shell.is-workbench.is-work
-    .container:has(.preview):has(.queue)
-    .controls-grid {
-    grid-template-columns: 1fr;
-    gap: var(--space-3);
-  }
+/* The sidebar is one column wide, so its settings stack. */
+.app-shell.is-workbench .controls-grid {
+  grid-template-columns: 1fr;
 }
 
 .drag-strip,
@@ -456,14 +371,6 @@ body {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.container::-webkit-scrollbar {
-  width: 0;
-  height: 0;
-  display: none;
 }
 
 .container.is-home {
@@ -478,7 +385,7 @@ body {
 }
 
 /* Full-bleed workbench: the grid/flex children scroll internally. */
-.app-shell.is-workbench.is-work .container {
+.app-shell.is-workbench.is-work .container:has(.preview) {
   overflow: hidden;
 }
 
@@ -508,7 +415,7 @@ body {
   --measure: 100%;
   --page-pad-x: clamp(0.7rem, 2.2vw, 1rem);
   --page-pad-top: clamp(2.35rem, 3.4vh, 2.65rem);
-  --page-pad-bottom: 0.65rem;
+  --page-pad-bottom: 0px;
 }
 
 .app-shell:not(.is-workbench).is-work:has(.preview:not(.is-expanded)) .container {
@@ -591,6 +498,7 @@ body {
   padding-top: 0.75rem;
   max-height: none;
   align-self: stretch;
+  overflow: visible;
 }
 
 .app-shell:not(.is-workbench) .preview:not(.is-expanded) .sidebar-scroll {
@@ -601,15 +509,42 @@ body {
 }
 
 .app-shell:not(.is-workbench) .preview:not(.is-expanded) .export-actions {
-  position: static;
-  background: none;
-  border-top: 1px solid var(--line);
+  /* Stays on screen while the settings scroll underneath. */
+  position: sticky;
+  bottom: 0;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  background: #070a10;
   margin-top: 0.25rem;
-  padding-top: 0.65rem;
+  padding: 0.6rem 0;
+}
+
+.app-shell:not(.is-workbench) .preview:not(.is-expanded) .estimate-summary {
+  margin: 0;
+  min-width: 0;
 }
 
 .app-shell:not(.is-workbench) .preview:not(.is-expanded) .export-primary-row {
-  flex-direction: column;
+  flex: 0 1 24rem;
+  flex-wrap: nowrap;
+}
+
+.app-shell:not(.is-workbench) .preview:not(.is-expanded) .export-primary-row > * {
+  flex: 1 1 auto;
+}
+
+@media (max-width: 620px) {
+  .app-shell:not(.is-workbench) .preview:not(.is-expanded) .export-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.4rem;
+  }
+
+  .app-shell:not(.is-workbench) .preview:not(.is-expanded) .export-primary-row {
+    flex: 0 0 auto;
+  }
 }
 
 
@@ -829,14 +764,14 @@ body {
 }
 
 .segment-item.is-selected {
-  background: var(--accent);
-  color: #041018;
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  color: var(--ink);
   box-shadow: none;
 }
 
 .segment-item.is-selected:hover:not(:disabled) {
-  background: var(--accent-hover);
-  color: #041018;
+  background: color-mix(in srgb, var(--ink) 18%, transparent);
+  color: var(--ink);
   border-color: transparent;
 }
 
@@ -895,25 +830,9 @@ body {
 
 .option-toggles {
   display: flex;
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.65rem 1.15rem;
-}
-
-.replace-hint {
-  margin: 0;
-  padding: 0;
-  min-height: 2.1em;
-  font-size: 12px;
-  font-weight: 550;
-  line-height: 1.35;
-  color: var(--warn);
-}
-
-.replace-hint.is-hidden {
-  visibility: hidden;
-  pointer-events: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.55rem;
 }
 
 .controls-grid {
@@ -931,10 +850,8 @@ body {
 }
 
 .control-label {
-  font-size: var(--type-label);
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  font-size: 0.82rem;
+  font-weight: 600;
   color: var(--label-ink);
 }
 
@@ -965,43 +882,14 @@ body {
   flex-shrink: 0;
 }
 
-.estimate-line-primary {
+.estimate-line {
   margin: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.35rem 0.45rem;
-  font-size: 0.9rem;
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  color: var(--ink);
-  letter-spacing: -0.02em;
-}
-
-.estimate-line-primary .estimate-arrow {
-  display: inline;
-  color: var(--ink-muted);
-  font-weight: 600;
-}
-
-.estimate-delta {
-  color: var(--ok);
-  font-weight: 750;
-}
-
-.estimate-delta.is-worse {
-  color: var(--warn);
-}
-
-.estimate-line-secondary {
-  margin: var(--space-1) 0 0;
-  font-size: 0.78rem;
-  font-weight: 550;
-  font-variant-numeric: tabular-nums;
+  font-size: 0.85rem;
+  font-weight: 500;
   color: var(--ink-muted);
 }
 
-.estimate-summary.is-blocked .estimate-line-primary {
+.estimate-summary.is-blocked .estimate-line {
   color: var(--danger);
 }
 
@@ -1022,35 +910,6 @@ body {
   font-weight: 600;
   line-height: 1.4;
   color: var(--warn);
-}
-
-.job-status-inline {
-  padding: 0;
-  border: none;
-  background: none;
-}
-
-.job-status-top {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem 0.75rem;
-  font-size: 0.8rem;
-  font-weight: 600;
-  color: var(--ink-muted);
-}
-
-.job-status-inline .job-status-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.job-status-eta {
-  font-size: 0.78rem;
-  font-weight: 550;
-  color: var(--ink-muted);
-  font-variant-numeric: tabular-nums;
 }
 
 .target-size-input {
@@ -1779,7 +1638,7 @@ button.update-install:hover:not(:disabled) {
 .sidebar-block {
   display: flex;
   flex-direction: column;
-  gap: 0.45rem;
+  gap: 0.65rem;
   flex: 0 0 auto;
   min-width: 0;
   max-width: 100%;
@@ -1809,7 +1668,7 @@ button.update-install:hover:not(:disabled) {
   overflow: hidden;
 }
 
-.filename-input input {
+.rename-field .filename-input input {
   appearance: none;
   flex: 1;
   min-width: 0;
@@ -2070,8 +1929,6 @@ button.danger:active:not(:disabled) {
 .action-progress {
   position: absolute;
   inset: 0 auto 0 0;
-  width: 100%;
-  transform-origin: left center;
   background: color-mix(in srgb, #041018 22%, transparent);
   pointer-events: none;
 }
@@ -2285,11 +2142,6 @@ button.danger:active:not(:disabled) {
   height: 1.5rem;
 }
 
-.preview.is-expanded .scrub.has-filmstrip,
-.preview.is-expanded .scrub.is-loading {
-  height: 1.5rem;
-}
-
 .preview.is-expanded .transport-row {
   width: 100%;
   margin-inline: 0;
@@ -2395,9 +2247,9 @@ button.danger:active:not(:disabled) {
 }
 
 .preview.is-expanded .scrub-handle {
-  width: 0.9rem;
-  height: 0.9rem;
-  min-height: 0.9rem;
+  width: 0.6rem;
+  height: 1.2rem;
+  min-height: 1.2rem;
 }
 
 .preview.is-expanded .cinema-actions button {
@@ -2753,66 +2605,6 @@ button.danger:active:not(:disabled) {
   border: none;
 }
 
-.scrub.has-filmstrip,
-.scrub.is-loading {
-  height: 2.85rem;
-  border-radius: var(--radius-sm);
-  overflow: visible;
-  background: #0a0d12;
-  border: 1px solid var(--line);
-}
-
-.filmstrip {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  pointer-events: none;
-  opacity: 0.55;
-  overflow: hidden;
-  border-radius: inherit;
-  z-index: 0;
-}
-
-.filmstrip-placeholder {
-  gap: 2px;
-  padding: 0;
-  background: #0a0d12;
-  opacity: 1;
-}
-
-.filmstrip-placeholder.is-loading {
-  display: flex;
-}
-
-.filmstrip-bone {
-  flex: 1 1 0;
-  background: linear-gradient(
-    90deg,
-    rgba(255, 255, 255, 0.04),
-    rgba(255, 255, 255, 0.1),
-    rgba(255, 255, 255, 0.04)
-  );
-  background-size: 200% 100%;
-  animation: shimmer 1.1s ease-in-out infinite;
-}
-
-@keyframes shimmer {
-  0% {
-    background-position: 100% 0;
-  }
-  100% {
-    background-position: -100% 0;
-  }
-}
-
-.filmstrip img {
-  flex: 1 1 0;
-  width: 0;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
 .scrub-track {
   position: absolute;
   left: 0;
@@ -2826,12 +2618,6 @@ button.danger:active:not(:disabled) {
   z-index: 1;
 }
 
-.scrub.has-filmstrip .scrub-track,
-.scrub.is-loading .scrub-track {
-  height: 12px;
-  background: rgba(5, 7, 12, 0.55);
-}
-
 .scrub-dim {
   position: absolute;
   top: 50%;
@@ -2841,16 +2627,6 @@ button.danger:active:not(:disabled) {
   pointer-events: none;
   z-index: 2;
   border-radius: 999px;
-}
-
-.scrub.has-filmstrip .scrub-dim,
-.scrub.is-loading .scrub-dim {
-  top: 0;
-  bottom: 0;
-  height: auto;
-  transform: none;
-  border-radius: 0;
-  background: rgba(5, 7, 12, 0.62);
 }
 
 .scrub-dim.left {
@@ -2896,12 +2672,6 @@ button.danger:active:not(:disabled) {
   box-sizing: border-box;
 }
 
-.scrub.has-filmstrip .scrub-range,
-.scrub.is-loading .scrub-range {
-  height: 12px;
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
-}
-
 .scrub-playhead {
   position: absolute;
   top: 50%;
@@ -2915,19 +2685,14 @@ button.danger:active:not(:disabled) {
   z-index: 3;
 }
 
-.scrub.has-filmstrip .scrub-playhead,
-.scrub.is-loading .scrub-playhead {
-  height: 70%;
-}
-
 .scrub-handle {
   position: absolute;
   top: 50%;
-  width: 1rem;
-  height: 1rem;
-  min-height: 1rem;
+  width: 0.65rem;
+  height: 1.5rem;
+  min-height: 1.5rem;
   padding: 0;
-  border-radius: 999px;
+  border-radius: 4px;
   border: 2px solid #fff;
   background: var(--accent);
   transform: translate(-50%, -50%);
@@ -2971,42 +2736,6 @@ button.danger:active:not(:disabled) {
   }
 }
 
-@media (max-width: 960px) {
-  /* Only collapse workbench columns when the shell is still in workbench mode
-     at intermediate widths; compact mode already stacks via :not(.is-workbench). */
-  .app-shell.is-workbench .preview-workbench {
-    grid-template-columns: 1fr;
-    gap: 1rem;
-  }
-
-  .app-shell.is-workbench .preview-stage {
-    min-height: clamp(10rem, 30vh, 18rem);
-    height: auto;
-  }
-
-  .app-shell.is-workbench .preview-sidebar {
-    width: 100%;
-    padding-left: 0;
-    padding-top: var(--space-3);
-    border-left: none;
-    border-top: 1px solid var(--line);
-    max-height: none;
-  }
-
-  .sidebar-scroll {
-    overflow: visible;
-  }
-
-  .export-actions {
-    position: sticky;
-    bottom: 0;
-  }
-
-  .transport-row .timecode-field {
-    width: 5.75rem;
-  }
-}
-
 /* Queue */
 .queue {
   margin: 0;
@@ -3032,19 +2761,20 @@ button.danger:active:not(:disabled) {
   box-shadow: none;
 }
 
-.queue-header {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0.15rem;
-  margin-bottom: var(--space-3);
+/* Below the settings in the editor sidebar. */
+.sidebar-scroll .queue {
+  margin-top: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line);
 }
 
-.queue-heading {
+.queue-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.1rem;
-  min-width: 0;
+  justify-content: space-between;
+  gap: 0.15rem 0.5rem;
+  margin-bottom: var(--space-2);
 }
 
 .queue h2 {
@@ -3060,11 +2790,16 @@ button.danger:active:not(:disabled) {
 }
 
 .queue-toolbar {
+  flex-wrap: wrap;
+  margin-left: auto;
   justify-content: flex-end;
   gap: 0.25rem;
 }
 
 .queue-toolbar button {
+  min-height: var(--hit-min);
+  padding: 0.25rem 0.5rem;
+  font-size: 0.8rem;
   display: inline-flex;
   align-items: center;
 }
@@ -3128,7 +2863,26 @@ button.ghost.icon-btn.queue-remove:hover:not(:disabled) {
   white-space: nowrap;
   cursor: pointer;
   min-height: var(--hit-min);
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.queue-title-head {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.queue-title-tail {
+  flex-shrink: 0;
+  white-space: pre;
+}
+
+.queue-item.is-open {
+  border-color: var(--line-strong);
+  background: var(--surface-raised);
 }
 
 .queue-title:hover:not(:disabled) {
@@ -3139,47 +2893,33 @@ button.ghost.icon-btn.queue-remove:hover:not(:disabled) {
 }
 
 .status-chip {
-  display: inline-flex;
-  align-items: center;
   flex-shrink: 0;
-  min-height: 1.35rem;
-  padding: 0.1rem 0.45rem;
-  border-radius: 999px;
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  font-size: 0.78rem;
+  font-weight: 600;
   white-space: nowrap;
-  color: var(--accent);
-  background: var(--accent-soft);
 }
 
 .status-chip-draft,
 .status-chip-queued {
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--ink-muted);
 }
 
 .status-chip-running,
 .status-chip.is-encoding {
   color: var(--accent);
-  background: var(--accent-soft);
 }
 
 .status-chip-succeeded,
 .status-chip.is-skipped {
   color: var(--ok);
-  background: var(--ok-soft);
 }
 
 .status-chip-failed {
   color: var(--danger);
-  background: var(--danger-soft);
 }
 
 .status-chip-cancelled {
   color: var(--ink-faint);
-  background: color-mix(in srgb, var(--ink) 6%, transparent);
 }
 
 .queue-meta-line {
@@ -3273,6 +3013,18 @@ button.ghost.icon-btn.queue-remove:hover:not(:disabled) {
   to {
     opacity: 1;
   }
+}
+
+/* Squeeze mark: squeezeMotion.ts draws each frame. */
+.squeeze-mark {
+  width: 2em;
+  height: 2em;
+  margin: -0.5em 0.3em -0.5em 0;
+  vertical-align: middle;
+  overflow: visible;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3527,8 +3279,8 @@ button.ghost.icon-btn.queue-remove:hover:not(:disabled) {
 
   .scrub-handle {
     width: 1.25rem;
-    height: 1.25rem;
-    min-height: 1.25rem;
+    height: 1.75rem;
+    min-height: 1.75rem;
   }
 
   .win-btn {

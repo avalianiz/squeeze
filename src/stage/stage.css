@@ -1,0 +1,464 @@
+/* Video screen. #root outranks the long workbench selectors. */
+#root .app-shell.is-stage {
+  --dock: rgba(16, 16, 18, 0.74);
+  background: var(--bg);
+
+  .container {
+    position: absolute;
+    inset: 0;
+    max-width: none;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .error-banner {
+    position: absolute;
+    z-index: 20;
+    top: 3rem;
+    left: 50%;
+    translate: -50% 0;
+    width: min(34rem, calc(100% - 2rem));
+  }
+
+  .preview,
+  .preview-workbench {
+    position: absolute;
+    inset: 0;
+    display: block;
+    height: auto;
+    margin: 0;
+    padding: 0;
+    max-width: none;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    overflow: hidden;
+  }
+
+  /* Glow */
+  .video-glow {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      opacity: 0.9;
+    }
+
+    &::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        rgba(8, 8, 9, 0.5),
+        rgba(8, 8, 9, 0.28) 30%,
+        rgba(8, 8, 9, 0.5)
+      );
+    }
+  }
+
+  /* Video */
+  .preview-main {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    height: auto;
+    padding: 2.9rem 1.25rem 1.1rem;
+  }
+
+  .preview-stage {
+    flex: 1 1 0;
+    min-height: 0;
+    height: auto;
+    display: grid;
+    place-items: center;
+    container-type: size;
+    overflow: visible;
+    border-radius: 0;
+    background: none;
+  }
+
+  .preview-video {
+    aspect-ratio: var(--ar, 16 / 9);
+    width: min(100cqw, 100cqh * var(--ar, 1.778));
+    height: auto;
+    max-width: none;
+    max-height: none;
+    border-radius: 14px;
+    background: #000;
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.06),
+      0 24px 60px rgba(0, 0, 0, 0.45);
+  }
+
+  /* Dock */
+  .timeline-panel {
+    anchor-name: --dock;
+    flex: 0 0 auto;
+    align-self: center;
+    width: min(60rem, 100%);
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.5rem 0.9rem;
+    padding: 0.75rem 1rem 0.8rem;
+    border-radius: 22px;
+    background: var(--dock);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 0 0 1px rgba(255, 255, 255, 0.05),
+      0 18px 50px rgba(0, 0, 0, 0.4);
+  }
+
+  .transport-row {
+    display: contents;
+  }
+
+  .transport-side-left,
+  .transport-skip {
+    display: none;
+  }
+
+  .transport-center {
+    grid-area: 1 / 1;
+  }
+
+  .scrub-row {
+    grid-area: 1 / 2;
+  }
+
+  .transport-side-right {
+    grid-area: 1 / 3;
+  }
+
+  .scrub-time {
+    min-width: 0;
+  }
+
+  .transport-btn {
+    width: 2.4rem;
+    height: 2.4rem;
+    min-height: 2.4rem;
+    border: 0;
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .scrub-track {
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  .scrub-dim {
+    background: none;
+  }
+
+  .scrub-range {
+    background: var(--accent);
+  }
+
+  .scrub-handle {
+    border-color: transparent;
+    background: #fff;
+  }
+
+  .scrub-playhead {
+    background: var(--squeeze);
+    box-shadow: none;
+  }
+
+  .volume-slider {
+    width: 0;
+    opacity: 0;
+    transition:
+      width 0.25s var(--ease),
+      opacity 0.2s;
+  }
+
+  .volume-control:is(:hover, :focus-within) .volume-slider {
+    width: 5rem;
+    opacity: 1;
+  }
+
+  .stage-row {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .stage-tool {
+    position: relative;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--ink);
+
+    &:hover,
+    &[aria-expanded="true"] {
+      background: rgba(255, 255, 255, 0.15);
+    }
+
+    svg {
+      width: 1.2rem;
+      height: 1.2rem;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+    }
+  }
+
+  .stage-count {
+    position: absolute;
+    top: -0.25rem;
+    right: -0.25rem;
+    min-width: 1.2rem;
+    padding: 0 0.3rem;
+    border-radius: 99px;
+    background: var(--accent);
+    color: var(--on-light);
+    font-size: 0.7rem;
+    font-weight: 750;
+    line-height: 1.2rem;
+  }
+
+  .stage-row .export-primary-row {
+    flex: 0 0 auto;
+
+    > * {
+      flex: none;
+      min-height: 2.75rem;
+      border-radius: 14px;
+    }
+
+    .action-primary {
+      min-width: 9.5rem;
+    }
+  }
+
+  /* Size */
+  .squeezer {
+    flex: 1 1 14rem;
+    min-width: 0;
+    --squeezer-ink: var(--accent);
+  }
+
+  .squeezer-box {
+    position: relative;
+    height: 64px;
+    cursor: ew-resize;
+    touch-action: none;
+    user-select: none;
+    border-radius: 14px;
+
+    &:has(input:focus-visible) {
+      outline: 2px solid var(--squeezer-ink);
+    }
+
+    svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      overflow: visible;
+    }
+  }
+
+  .squeezer-bar {
+    fill: color-mix(in oklab, var(--squeeze) var(--strain, 0%), var(--squeezer-ink));
+  }
+
+  .squeezer-arc {
+    fill: none;
+    stroke: var(--squeezer-ink);
+    stroke-width: 3.5;
+    stroke-linecap: round;
+  }
+
+  .squeezer-label {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+    color: var(--on-light);
+    font-size: 1.1rem;
+    font-weight: 780;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .squeezer-input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    margin: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .squeezer.is-locked .squeezer-box {
+    cursor: default;
+  }
+
+  .squeezer-caption {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    padding: 0 0.4rem;
+    color: var(--ink-muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+
+    > :last-child {
+      text-align: right;
+    }
+  }
+
+  .squeezer-presets button {
+    min-height: 0;
+    padding: 0.1rem 0.6rem;
+    border: 0;
+    border-radius: 99px;
+    background: none;
+    color: inherit;
+    font-size: inherit;
+
+    &:hover:not(:disabled) {
+      color: #fff;
+    }
+
+    &.is-on {
+      background: rgba(255, 255, 255, 0.13);
+      color: #fff;
+    }
+  }
+
+  /* Settings and queue open above the dock. */
+  .preview-sidebar {
+    position: absolute;
+    z-index: 10;
+    right: max(1.25rem, calc(50% - 30rem));
+    bottom: 13rem;
+    width: min(23rem, calc(100% - 2.5rem));
+    height: auto;
+    max-height: calc(100% - 16.5rem);
+    display: flex;
+    flex-direction: column;
+    padding: 1rem;
+    border: 0;
+    border-radius: 20px;
+    background: #17191d;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 24px 60px rgba(0, 0, 0, 0.5);
+    overflow: hidden;
+    transform-origin: 80% 100%;
+    transition:
+      opacity 0.18s,
+      transform 0.28s var(--ease),
+      visibility 0.18s;
+
+    &[data-panel="none"] {
+      opacity: 0;
+      visibility: hidden;
+      transform: translateY(10px) scale(0.96);
+    }
+
+    &[data-panel="queue"] .sidebar-scroll > :not(.queue),
+    &:not([data-panel="queue"]) .queue {
+      display: none;
+    }
+  }
+
+  .sidebar-scroll {
+    min-height: 0;
+    overflow: auto;
+  }
+
+  .queue {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  @supports (bottom: anchor(top)) {
+    .preview-sidebar {
+      position-anchor: --dock;
+      right: anchor(right);
+      bottom: calc(anchor(top) + 0.7rem);
+      max-height: calc(anchor-size(height) * 0 + 100vh - 17rem);
+    }
+  }
+
+  @media (max-width: 700px) {
+    .stage-row {
+      flex-wrap: wrap;
+    }
+
+    .squeezer {
+      flex-basis: 100%;
+    }
+
+    .stage-row .export-primary-row {
+      flex: 1 1 auto;
+
+      .action-primary {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+    }
+
+    .preview-main {
+      gap: 0.6rem;
+      padding: 2.6rem 0.6rem 0.6rem;
+    }
+  }
+
+  @media (max-height: 520px) {
+    .squeezer-caption {
+      display: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .preview-video {
+      animation: stage-video 0.7s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .timeline-panel {
+      animation: stage-dock 0.65s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+  }
+}
+
+@keyframes stage-video {
+  from {
+    transform: scale(0.82);
+    filter: blur(14px);
+  }
+}
+
+@keyframes stage-dock {
+  from {
+    transform: translateY(2.5rem);
+    opacity: 0;
+  }
+}

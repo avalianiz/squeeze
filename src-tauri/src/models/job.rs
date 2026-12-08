@@ -22,6 +22,9 @@ pub struct CompressionJob {
     pub error: Option<String>,
     pub progress_percent: f64,
     pub output_size_bytes: Option<u64>,
+    /// Read when the job is added: replace mode overwrites the original.
+    #[serde(default)]
+    pub input_size_bytes: Option<u64>,
     pub settings: CompressionSettings,
     pub output_mode: OutputMode,
     pub trim: Option<TrimRange>,

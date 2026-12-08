@@ -12,7 +12,6 @@ use filesystem::discovery;
 use filesystem::output::sanitize_stem;
 use jobs::state::JobManager;
 use jobs::worker;
-use media::filmstrip::FilmstripResult;
 use models::{
     CompressionJob, CompressionSettings, DropIngestResult, JobKind, JobSettingsInput, Media,
     OutputMode, PlanPreview, TrimRange,
@@ -133,12 +132,6 @@ async fn preview_plan(
         duration_seconds,
         &CompressionSettings::from_input(&settings),
     ))
-}
-
-#[tauri::command]
-async fn extract_filmstrip(path: String, count: Option<u32>) -> Result<FilmstripResult, AppError> {
-    media::binaries::ensure()?;
-    media::filmstrip::extract(Path::new(&path), count.unwrap_or(10)).await
 }
 
 #[tauri::command]
@@ -473,7 +466,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             probe_media,
             preview_plan,
-            extract_filmstrip,
             enqueue_job,
             update_queued_job,
             start_draft,
