@@ -1,8 +1,8 @@
 ## What's new
 
-- Auto-update with a signed updater and in-app update prompt
-- Desktop notifications when a job finishes
-- Draft queue so you can stage clips before compressing
-- Filmstrip trim preview with clearer start and end handles
-- More reliable target-size encoding, folder import, and output naming
-- UI polish across the workbench and settings
+- New look: your video takes center stage, with a glow that follows its colors
+- Drag the size bar to squeeze your video down, with a quality estimate as you go
+- New animation while it compresses
+- Videos hit the target size more reliably, even with several audio tracks
+- New option to keep a video that still ends up over the target
+- Layout adapts to smaller windows
