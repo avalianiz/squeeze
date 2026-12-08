@@ -14,8 +14,12 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-22.04
+    # The path tests use Windows paths.
+    runs-on: windows-latest
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
 
@@ -25,13 +29,6 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - name: Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            patchelf libssl-dev
 
       - run: npm ci
 
@@ -45,5 +42,5 @@ jobs:
         run: |
           # Tauri won't compile without its sidecars, but the tests never run them.
           mkdir -p src-tauri/binaries
-          touch src-tauri/binaries/{ffmpeg,ffprobe}-x86_64-unknown-linux-gnu
+          touch src-tauri/binaries/{ffmpeg,ffprobe}-x86_64-pc-windows-msvc.exe
           cargo test --locked --lib --manifest-path src-tauri/Cargo.toml
