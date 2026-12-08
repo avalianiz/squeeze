@@ -16,6 +16,13 @@ pub struct CompressionSettings {
     pub max_fps: Option<u32>,
     #[serde(default)]
     pub mute_audio: bool,
+    /// Save the result even when it lands above the target.
+    #[serde(default = "default_true")]
+    pub keep_over_target: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,6 +34,8 @@ pub struct JobSettingsInput {
     pub max_width: Option<u32>,
     pub max_height: Option<u32>,
     pub max_fps: Option<u32>,
+    #[serde(default = "default_true")]
+    pub keep_over_target: bool,
 }
 
 impl CompressionSettings {
@@ -43,6 +52,7 @@ impl CompressionSettings {
             max_height: None,
             max_fps: None,
             mute_audio: false,
+            keep_over_target: true,
         }
     }
 
@@ -55,6 +65,7 @@ impl CompressionSettings {
         settings.max_width = input.max_width;
         settings.max_height = input.max_height;
         settings.max_fps = input.max_fps;
+        settings.keep_over_target = input.keep_over_target;
         if settings.mute_audio {
             settings.audio_bitrate_kbps = 0;
         }

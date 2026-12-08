@@ -7,6 +7,10 @@ pub struct BitratePlan {
 }
 
 const ABSOLUTE_MIN_VIDEO_BPS: u32 = 50_000;
+/// MP4 index and muxing cost. Invisible on short clips, but on long low-bitrate
+/// ones it is enough to push the file past the target.
+const CONTAINER_OVERHEAD_BPS: u32 = 16_000;
+const MIN_RETRY_VIDEO_BPS: u32 = 30_000;
 
 pub fn plan_bitrates(
     duration_seconds: f64,
@@ -19,7 +23,7 @@ pub fn plan_bitrates(
     let audio_bitrate_bps = settings.effective_audio_bitrate_kbps().saturating_mul(1000);
     let usable_bytes = (settings.target_size_bytes as f64) * 0.97;
     let total_bits = usable_bytes * 8.0;
-    let total_bitrate = total_bits / duration_seconds;
+    let total_bitrate = total_bits / duration_seconds - CONTAINER_OVERHEAD_BPS as f64;
 
     if total_bitrate <= audio_bitrate_bps as f64 {
         return Err(AppError::TargetBitrateTooLow);
@@ -36,9 +40,34 @@ pub fn plan_bitrates(
     })
 }
 
-pub fn scale_video_bitrate(plan: &BitratePlan, factor: f64) -> BitratePlan {
+/// Splits the audio budget so extra tracks don't push the file past the target.
+/// The first track gets half, since it's the one most players use.
+pub fn audio_track_bitrates(total_bps: u32, tracks: usize) -> Vec<u32> {
+    if tracks <= 1 {
+        return vec![total_bps; tracks];
+    }
+    let first = total_bps / 2;
+    let rest = (total_bps - first) / (tracks - 1) as u32;
+    let mut rates = vec![rest; tracks];
+    rates[0] = first;
+    rates
+}
+
+/// Second-attempt plan, lowered by how far the first attempt overshot.
+pub fn retry_plan(
+    plan: &BitratePlan,
+    actual_bytes: u64,
+    target_bytes: u64,
+    duration_seconds: f64,
+) -> BitratePlan {
+    let excess_bytes = actual_bytes as f64 - target_bytes as f64 * 0.97;
+    let excess_bps = excess_bytes * 8.0 / duration_seconds;
+    let video = plan.video_bitrate_bps as f64;
+    let lowered = (video - excess_bps)
+        .min(video * 0.85)
+        .max(MIN_RETRY_VIDEO_BPS as f64);
     BitratePlan {
-        video_bitrate_bps: ((plan.video_bitrate_bps as f64) * factor).floor() as u32,
+        video_bitrate_bps: lowered.floor() as u32,
         audio_bitrate_bps: plan.audio_bitrate_bps,
     }
 }
@@ -93,7 +122,7 @@ fn format_target_mb(bytes: u64) -> String {
 
 fn min_target_bytes_for(duration_seconds: f64, audio_kbps: u32) -> u64 {
     let audio_bps = audio_kbps.saturating_mul(1000) as f64;
-    let needed_bps = ABSOLUTE_MIN_VIDEO_BPS as f64 + audio_bps + 1.0;
+    let needed_bps = ABSOLUTE_MIN_VIDEO_BPS as f64 + CONTAINER_OVERHEAD_BPS as f64 + audio_bps + 1.0;
     let bytes = (needed_bps * duration_seconds / 8.0) / 0.97;
     bytes.ceil() as u64
 }
@@ -113,13 +142,13 @@ const FIT_LADDER: &[FitCandidate] = &[
         max_fps: None,
     },
     FitCandidate {
-        label: "1080p · 60 fps",
+        label: "1080p at 60 fps",
         max_width: Some(1920),
         max_height: Some(1080),
         max_fps: Some(60),
     },
     FitCandidate {
-        label: "1080p · 30 fps",
+        label: "1080p at 30 fps",
         max_width: Some(1920),
         max_height: Some(1080),
         max_fps: Some(30),
@@ -131,13 +160,13 @@ const FIT_LADDER: &[FitCandidate] = &[
         max_fps: None,
     },
     FitCandidate {
-        label: "720p · 60 fps",
+        label: "720p at 60 fps",
         max_width: Some(1280),
         max_height: Some(720),
         max_fps: Some(60),
     },
     FitCandidate {
-        label: "720p · 30 fps",
+        label: "720p at 30 fps",
         max_width: Some(1280),
         max_height: Some(720),
         max_fps: Some(30),
@@ -297,6 +326,32 @@ mod tests {
             plan_bitrates(60.0 * 60.0 * 3.0, &settings),
             Err(AppError::TargetBitrateTooLow)
         ));
+    }
+
+    #[test]
+    fn retry_drops_by_the_overshoot() {
+        let plan = BitratePlan {
+            video_bitrate_bps: 1_000_000,
+            audio_bitrate_bps: 128_000,
+        };
+        // Barely over: the usual 15% cut.
+        let small = retry_plan(&plan, 10_010_000, 10_000_000, 60.0);
+        assert_eq!(small.video_bitrate_bps, 850_000);
+        // 3.3 MB over the safe size in 60s needs 440 kbps off.
+        let large = retry_plan(&plan, 13_000_000, 10_000_000, 60.0);
+        assert_eq!(large.video_bitrate_bps, 560_000);
+        // Never below the floor.
+        let huge = retry_plan(&plan, 90_000_000, 10_000_000, 60.0);
+        assert_eq!(huge.video_bitrate_bps, MIN_RETRY_VIDEO_BPS);
+    }
+
+    #[test]
+    fn audio_tracks_share_one_budget() {
+        assert!(audio_track_bitrates(128_000, 0).is_empty());
+        assert_eq!(audio_track_bitrates(128_000, 1), [128_000]);
+        assert_eq!(audio_track_bitrates(128_000, 2), [64_000, 64_000]);
+        assert_eq!(audio_track_bitrates(128_000, 3), [64_000, 32_000, 32_000]);
+        assert!(audio_track_bitrates(128_000, 6).iter().sum::<u32>() <= 128_000);
     }
 
     #[test]

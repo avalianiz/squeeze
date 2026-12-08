@@ -10,10 +10,10 @@ use tokio::process::Command;
 use crate::error::AppError;
 use crate::filesystem::discovery::same_path;
 use crate::filesystem::output::{
-    backup_path, beside_original_unique, replace_final_path, temp_path,
+    backup_path, beside_original_unique, replace_final_path, retry_temp_path, temp_path,
 };
 use crate::media::binaries;
-use crate::media::bitrate::{plan_bitrates, scale_video_bitrate, BitratePlan};
+use crate::media::bitrate::{audio_track_bitrates, plan_bitrates, retry_plan, BitratePlan};
 use crate::media::ffprobe;
 use crate::models::{
     CompressResult, CompressionSettings, JobKind, Media, OutputMode, TrimRange,
@@ -118,6 +118,7 @@ where
         &plan,
         encode_duration,
         active_trim,
+        media.audio_track_count,
         cancel.clone(),
         &on_progress,
     )
@@ -133,23 +134,52 @@ where
             let _ = std::fs::remove_file(&temp);
             return Err(AppError::Cancelled);
         }
-        let _ = std::fs::remove_file(&temp);
-        let retry = scale_video_bitrate(&plan, 0.85);
-        encode_to(
+        // The first result stays on disk until the second one beats it: on a
+        // long video it can be an hour of work.
+        let retry_temp = retry_temp_path(path);
+        let retry = retry_plan(&plan, size, settings.target_size_bytes, encode_duration);
+        let outcome = encode_to(
             path,
-            &temp,
+            &retry_temp,
             settings,
             &retry,
             encode_duration,
             active_trim,
+            media.audio_track_count,
             cancel.clone(),
             &on_progress,
         )
-        .await?;
-        retried = true;
-        size = std::fs::metadata(&temp)
-            .map(|m| m.len())
-            .map_err(|e| AppError::Io(format!("couldn't read temp output: {e}")))?;
+        .await;
+        match outcome {
+            Ok(()) => {
+                retried = true;
+                let retry_size = std::fs::metadata(&retry_temp).map(|m| m.len());
+                match retry_size {
+                    Ok(bytes) if bytes < size => {
+                        if let Err(e) = std::fs::rename(&retry_temp, &temp) {
+                            let _ = std::fs::remove_file(&retry_temp);
+                            let _ = std::fs::remove_file(&temp);
+                            return Err(AppError::Io(format!(
+                                "couldn't move output into place: {e}"
+                            )));
+                        }
+                        size = bytes;
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(&retry_temp);
+                    }
+                }
+            }
+            Err(AppError::Cancelled) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(AppError::Cancelled);
+            }
+            Err(err) if !settings.keep_over_target => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(err);
+            }
+            Err(_) => {}
+        }
     }
 
     if cancel.load(Ordering::SeqCst) {
@@ -157,7 +187,8 @@ where
         return Err(AppError::Cancelled);
     }
 
-    if size > settings.target_size_bytes {
+    let over_target = size > settings.target_size_bytes;
+    if over_target && (!settings.keep_over_target || size >= media.size_bytes) {
         let _ = std::fs::remove_file(&temp);
         return Err(AppError::EncodingFailed(format!(
             "{:.1} MB after retry, over the {:.0} MB target",
@@ -166,12 +197,21 @@ where
         )));
     }
 
-    let final_out = finalize_output(path, &temp, output_mode, output_name, "-squeezed")?;
+    // A miss never overwrites the original; it is saved next to it instead.
+    let kept_original = over_target && output_mode == OutputMode::Replace;
+    let final_mode = if kept_original {
+        OutputMode::CopyBeside
+    } else {
+        output_mode
+    };
+    let final_out = finalize_output(path, &temp, final_mode, output_name, "-squeezed")?;
 
     on_progress(encode_duration, encode_duration, 100.0);
 
-    let note = if retried {
-        Some("landed after 85% bitrate retry".to_string())
+    let note = if kept_original {
+        Some("Original kept because this missed the target".to_string())
+    } else if retried && !over_target {
+        Some("Took two tries to fit".to_string())
     } else {
         None
     };
@@ -603,6 +643,7 @@ async fn encode_to<F>(
     plan: &BitratePlan,
     duration_seconds: f64,
     trim: Option<&TrimRange>,
+    audio_tracks: usize,
     cancel: Arc<AtomicBool>,
     on_progress: &F,
 ) -> Result<(), AppError>
@@ -658,9 +699,12 @@ where
         args.extend([
             "-c:a".to_string(),
             "aac".to_string(),
-            "-b:a".to_string(),
-            plan.audio_bitrate_bps.to_string(),
         ]);
+        let rates = audio_track_bitrates(plan.audio_bitrate_bps, audio_tracks);
+        for (track, rate) in rates.iter().enumerate() {
+            args.push(format!("-b:a:{track}"));
+            args.push(rate.to_string());
+        }
     }
 
     args.extend([
