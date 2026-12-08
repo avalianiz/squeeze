@@ -102,6 +102,11 @@ fn media_from_probe(path: &Path, probe: FfprobeJson) -> Result<Media, AppError> 
         }),
         video_codec: video.and_then(|stream| stream.codec_name.clone()),
         audio_codec: audio.and_then(|stream| stream.codec_name.clone()),
+        audio_track_count: probe
+            .streams
+            .iter()
+            .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
+            .count(),
     })
 }
 

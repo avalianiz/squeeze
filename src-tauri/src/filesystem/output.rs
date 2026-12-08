@@ -7,6 +7,11 @@ pub fn temp_path(input: &Path) -> PathBuf {
     input.with_file_name(format!("{stem}.tmp-compressed.mp4"))
 }
 
+pub fn retry_temp_path(input: &Path) -> PathBuf {
+    let stem = stem(input);
+    input.with_file_name(format!("{stem}.retry.tmp-compressed.mp4"))
+}
+
 pub fn beside_original(input: &Path, output_name: Option<&str>, suffix: &str) -> PathBuf {
     let stem = resolve_stem(input, output_name);
     // Custom names are used as-is; only auto-named outputs get -squeezed/-trimmed.

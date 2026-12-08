@@ -10,4 +10,5 @@ pub struct Media {
     pub frame_rate: Option<f64>,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
+    pub audio_track_count: usize,
 }
