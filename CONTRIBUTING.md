@@ -26,7 +26,7 @@ Before you push a `v*` release tag, run:
 npm run preflight
 ```
 
-That typechecks the frontend and checks `NOTICES.txt`. The Release workflow runs the same checks on one cheap runner before it starts the four installer builds.
+That typechecks the frontend and checks `NOTICES.txt`. The tag must match the version in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, or the release stops.
 
 Do not commit `src-tauri/binaries/`, installer artifacts, `.env` files, or anything under `.keys/`. The updater private key stays in GitHub secrets.
 
@@ -42,12 +42,11 @@ Commit the updated `NOTICES.txt` with the lockfile change.
 
 ## Builds on GitHub
 
-GitHub Actions minutes are limited, so workflows do not run on pushes or pull requests.
-
+- Pull requests run the typecheck, frontend build, notices check and Rust tests.
 - App installers are built only when a `v*` tag is pushed (or when the Release workflow is run by hand from that tag).
 - FFmpeg sidecars are built only when someone runs the Build FFmpeg sidecars workflow by hand. Run it when `scripts/ffmpeg/` changes, then use the new `ffmpeg-sidecars-*` release from `npm run setup:ffmpeg`.
 
-Don't push a `v*` tag to try a build. That spends a full Windows, Linux, and macOS matrix.
+Don't push a `v*` tag to try a build. If it builds, it goes out to everyone.
 
 ## License
 

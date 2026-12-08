@@ -7,8 +7,7 @@
 # Publish a release with tag ffmpeg-sidecars-* so `npm run setup:ffmpeg` can
 # download them. Re-run when scripts/ffmpeg/versions.env or configure-flags change.
 #
-# Manual only. One run compiles FFmpeg on four runners, and the macOS runners
-# bill minutes at 10x. Do not add a push or pull_request trigger.
+# Manual only.
 
 name: Build FFmpeg sidecars
 
@@ -39,11 +38,11 @@ jobs:
             os: ubuntu-22.04
             package: zip
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             package: tar.gz
           - target: x86_64-apple-darwin
             # macos-13 (Intel) is retired; cross-compile x86_64 on Apple Silicon.
-            os: macos-14
+            os: macos-15
             package: tar.gz
 
     runs-on: ${{ matrix.os }}
@@ -52,7 +51,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux deps
         if: runner.os == 'Linux'
@@ -71,23 +70,12 @@ jobs:
       - name: Build sidecars
         run: |
           set -euxo pipefail
-          # Guard against CRLF if someone edits scripts on Windows without gitattributes.
-          if [[ "$(uname -s)" == "Darwin" ]]; then
-            for f in scripts/ffmpeg/*.sh scripts/ffmpeg/versions.env scripts/setup-ffmpeg.sh; do
-              [[ -f "$f" ]] || continue
-              sed -i.bak 's/\r$//' "$f"
-              rm -f "${f}.bak"
-            done
-          else
-            sed -i 's/\r$//' scripts/ffmpeg/*.sh scripts/ffmpeg/versions.env scripts/setup-ffmpeg.sh || true
-          fi
           chmod +x scripts/ffmpeg/build.sh scripts/ffmpeg/verify-capabilities.sh
-          head -1 scripts/ffmpeg/build.sh | od -An -tx1 | head -1
           ./scripts/ffmpeg/build.sh --target "${{ matrix.target }}" --out-dir src-tauri/binaries
 
       - name: Upload configure logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ffmpeg-fail-logs-${{ matrix.target }}
           path: |
@@ -123,36 +111,12 @@ jobs:
           ls -lh "ffmpeg-${{ matrix.target }}.exe" "ffprobe-${{ matrix.target }}.exe"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: squeeze-ffmpeg-${{ matrix.target }}
           path: squeeze-ffmpeg-${{ matrix.target }}.${{ matrix.package }}
           if-no-files-found: error
           retention-days: 30
-
-      - name: Record sizes
-        run: |
-          mkdir -p size-reports
-          {
-            echo "target=${{ matrix.target }}"
-            echo "runner=${{ matrix.os }}"
-            if [[ -f src-tauri/binaries/ffmpeg-${{ matrix.target }} ]]; then
-              stat -c 'ffmpeg_bytes=%s' "src-tauri/binaries/ffmpeg-${{ matrix.target }}" 2>/dev/null \
-                || stat -f 'ffmpeg_bytes=%z' "src-tauri/binaries/ffmpeg-${{ matrix.target }}"
-              stat -c 'ffprobe_bytes=%s' "src-tauri/binaries/ffprobe-${{ matrix.target }}" 2>/dev/null \
-                || stat -f 'ffprobe_bytes=%z' "src-tauri/binaries/ffprobe-${{ matrix.target }}"
-            else
-              stat -c 'ffmpeg_bytes=%s' "src-tauri/binaries/ffmpeg-${{ matrix.target }}.exe"
-              stat -c 'ffprobe_bytes=%s' "src-tauri/binaries/ffprobe-${{ matrix.target }}.exe"
-            fi
-          } > "size-reports/${{ matrix.target }}.txt"
-          cat "size-reports/${{ matrix.target }}.txt"
-
-      - name: Upload size report
-        uses: actions/upload-artifact@v4
-        with:
-          name: size-report-${{ matrix.target }}
-          path: size-reports/${{ matrix.target }}.txt
 
   publish:
     needs: ffmpeg
@@ -160,30 +124,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Download all packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           pattern: squeeze-ffmpeg-*
           merge-multiple: true
 
-      - name: Download size reports
-        uses: actions/download-artifact@v4
-        with:
-          path: size-reports
-          pattern: size-report-*
-          merge-multiple: true
-
-      - name: Summarize sizes
-        run: |
-          echo "## FFmpeg sidecar sizes" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat size-reports/*.txt >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          ls -lh artifacts/
-
       - name: Publish ffmpeg-sidecars release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ffmpeg-sidecars-${{ github.run_number }}
           name: FFmpeg sidecars (${{ github.run_number }})
@@ -196,5 +144,8 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.zip
           fail_on_unmatched_files: true
+          # Installed apps look for updates on the latest release, so this must never be it.
+          prerelease: true
+          make_latest: "false"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

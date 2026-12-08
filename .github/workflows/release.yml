@@ -2,8 +2,7 @@
 # Requires FFmpeg sidecar artifacts (from Build FFmpeg sidecars workflow or
 # an ffmpeg-sidecars-* GitHub release).
 # Releases only run from v* tags (no release-N drafts).
-# A tag spends one Windows runner, one Linux runner, and two macOS runners.
-# There is no pull_request trigger. Do not add one.
+# The release stays a draft unless all four builds succeed.
 
 name: Release
 
@@ -37,17 +36,32 @@ jobs:
           echo "Push a tag, or workflow_dispatch from that tag ref." >&2
           exit 1
 
-  # Cheap gate so a broken frontend does not spend four paid runners.
+  # Cheap gate so a broken frontend does not start four builds.
   check:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Tag matches app version
+        run: |
+          set -euo pipefail
+          pkg="$(jq -r .version package.json)"
+          conf="$(jq -r .version src-tauri/tauri.conf.json)"
+          cargo="$(grep -m1 '^version' src-tauri/Cargo.toml | cut -d'"' -f2)"
+          for v in "$pkg" "$conf" "$cargo"; do
+            if [[ "v$v" != "$GITHUB_REF_NAME" ]]; then
+              echo "::error::Tag is $GITHUB_REF_NAME, but package.json=$pkg tauri.conf.json=$conf Cargo.toml=$cargo"
+              exit 1
+            fi
+          done
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -60,6 +74,25 @@ jobs:
 
       - name: Notices up to date
         run: npm run notices -- --check
+
+      # Made here, once, so the four builds don't each create their own.
+      - name: Create draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$draft" != true ]]; then
+              echo "::error::$GITHUB_REF_NAME is already published."
+              exit 1
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "Squeeze $GITHUB_REF_NAME" --notes ""
+          fi
+          id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
   release:
     needs: check
@@ -76,11 +109,11 @@ jobs:
             target: x86_64-unknown-linux-gnu
             args: --target x86_64-unknown-linux-gnu
             bundler_ext: tar.gz
-          - platform: macos-14
+          - platform: macos-15
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin
             bundler_ext: tar.gz
-          - platform: macos-14
+          - platform: macos-15
             target: x86_64-apple-darwin
             args: --target x86_64-apple-darwin
             bundler_ext: tar.gz
@@ -91,10 +124,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -152,37 +185,6 @@ jobs:
           ls -lh src-tauri/binaries/
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Import Windows code signing certificate
-        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
-        shell: pwsh
-        env:
-          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-        run: |
-          $bytes = [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE)
-          $path = Join-Path $env:RUNNER_TEMP "squeeze-codesign.pfx"
-          [IO.File]::WriteAllBytes($path, $bytes)
-          Import-PfxCertificate `
-            -FilePath $path `
-            -CertStoreLocation Cert:\CurrentUser\My `
-            -Password (ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force) `
-            | Out-Null
-          $cert = Get-ChildItem Cert:\CurrentUser\My |
-            Where-Object { $_.HasPrivateKey -and $_.Thumbprint } |
-            Select-Object -First 1
-          if (-not $cert) { throw "No code signing certificate imported" }
-
-          $confPath = "src-tauri/tauri.conf.json"
-          $json = Get-Content $confPath -Raw | ConvertFrom-Json
-          if (-not $json.bundle.windows) {
-            $json.bundle | Add-Member -NotePropertyName windows -NotePropertyValue ([pscustomobject]@{}) -Force
-          }
-          $json.bundle.windows | Add-Member -NotePropertyName certificateThumbprint -NotePropertyValue $cert.Thumbprint -Force
-          $json.bundle.windows | Add-Member -NotePropertyName digestAlgorithm -NotePropertyValue "sha256" -Force
-          $json.bundle.windows | Add-Member -NotePropertyName timestampUrl -NotePropertyValue "http://timestamp.digicert.com" -Force
-          $json | ConvertTo-Json -Depth 30 | Set-Content -Path $confPath -Encoding utf8
-          Write-Host "Configured Authenticode signing with thumbprint $($cert.Thumbprint)"
 
       - name: Require update signing key
         shell: bash
@@ -243,10 +245,39 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          releaseId: ${{ needs.check.outputs.release_id }}
+          # Both end up in latest.json: the download links and the notes.
           tagName: ${{ github.ref_name }}
-          releaseName: Squeeze ${{ github.ref_name }}
           releaseBody: ${{ steps.notes.outputs.body }}
-          releaseDraft: false
-          prerelease: false
           args: ${{ matrix.args }}
           includeUpdaterJson: true
+
+  # Only runs if all four builds worked. Otherwise the release stays a draft.
+  publish:
+    needs: [check, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check latest.json covers every platform
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" -p latest.json
+          if ! jq -e --arg v "${GITHUB_REF_NAME#v}" '
+            .version == $v and
+            (["windows-x86_64", "linux-x86_64", "darwin-aarch64", "darwin-x86_64"]
+              - (.platforms | keys) == [])
+          ' latest.json; then
+            echo "::error::latest.json is incomplete, so the release stays a draft."
+            exit 1
+          fi
+
+      - name: Publish
+        env:
+          ID: ${{ needs.check.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          jq '{body: .notes, draft: false, make_latest: "true"}' latest.json |
+            gh api -X PATCH "repos/$GH_REPO/releases/$ID" --input - --jq .html_url
