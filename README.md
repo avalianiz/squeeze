@@ -17,7 +17,7 @@ ___
 
 <br />
 
-<img src="public/assets/demo.gif" alt="Demo gif for Squeeze" width="820" />
+<img src="public/assets/demo.webp" alt="Squeeze compressing a video" width="820" />
 
 </div>
 
