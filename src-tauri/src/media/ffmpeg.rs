@@ -101,7 +101,9 @@ where
 
     let needs_trim = active_trim.is_some();
 
-    if media.size_bytes <= settings.target_size_bytes && !needs_trim {
+    if media.size_bytes <= settings.target_size_bytes
+        && !edits_change_file(&media, settings, needs_trim)
+    {
         on_progress(encode_duration, encode_duration, 100.0);
         return Ok(CompressResult {
             output_path: media.path,
@@ -505,12 +507,49 @@ async fn output_matches(
     duration_matches(requested, probed.duration_seconds)
 }
 
+/// Whether the requested edits would change a file that already fits the
+/// target. If not, the file is left alone.
+fn edits_change_file(media: &Media, settings: &CompressionSettings, needs_trim: bool) -> bool {
+    if needs_trim {
+        return true;
+    }
+    if settings.mute_audio && media.audio_track_count > 0 {
+        return true;
+    }
+    if exceeds_resolution_cap(media, settings) {
+        return true;
+    }
+    !source_plays_everywhere_at(media, settings.max_fps.unwrap_or(DEFAULT_FPS_CAP))
+}
+
+/// Orientation does not matter: the cap is a long side and a short side, same
+/// as the scale filter, so the coded size works for rotated clips too.
+fn exceeds_resolution_cap(media: &Media, settings: &CompressionSettings) -> bool {
+    let (max_w, max_h) = (settings.max_width, settings.max_height);
+    if max_w.is_none() && max_h.is_none() {
+        return false;
+    }
+    let (Some(w), Some(h)) = (media.width, media.height) else {
+        return true;
+    };
+    match (max_w, max_h) {
+        (Some(mw), Some(mh)) => w.max(h) > mw.max(mh) || w.min(h) > mw.min(mh),
+        (Some(mw), None) => w > mw,
+        (None, Some(mh)) => h > mh,
+        (None, None) => false,
+    }
+}
+
 /// 8-bit 4:2:0 at no more than 60 fps. Anything else gets re-encoded so phones
 /// can hardware decode it and don't play it as slow motion.
 fn source_plays_everywhere(media: &Media) -> bool {
+    source_plays_everywhere_at(media, DEFAULT_FPS_CAP)
+}
+
+fn source_plays_everywhere_at(media: &Media, fps_cap: u32) -> bool {
     let fps_ok = media
         .frame_rate
-        .map(|fps| !exceeds_fps_cap(fps, DEFAULT_FPS_CAP))
+        .map(|fps| !exceeds_fps_cap(fps, fps_cap))
         .unwrap_or(false);
     fps_ok && is_8bit_420(media.pix_fmt.as_deref())
 }
@@ -1121,6 +1160,37 @@ mod tests {
         settings.max_height = Some(1080);
         let filters = video_filters(&settings, Some(30.0));
         assert!(filters[0].starts_with("scale=w='if(gt(ih,iw),min(1080,iw),min(1920,iw))'"));
+    }
+
+    #[test]
+    fn small_file_skipped_only_when_nothing_changes() {
+        let settings = CompressionSettings::default_target();
+        let plain = media(Some(30.0), Some("yuv420p"));
+        assert!(!edits_change_file(&plain, &settings, false));
+        assert!(edits_change_file(&plain, &settings, true));
+
+        let mut muted = settings.clone();
+        muted.mute_audio = true;
+        assert!(edits_change_file(&plain, &muted, false));
+        let mut silent = plain.clone();
+        silent.audio_track_count = 0;
+        silent.audio_codec = None;
+        assert!(!edits_change_file(&silent, &muted, false));
+
+        let mut p720 = settings.clone();
+        p720.max_width = Some(1280);
+        p720.max_height = Some(720);
+        assert!(edits_change_file(&plain, &p720, false));
+        let mut small = plain.clone();
+        small.width = Some(720);
+        small.height = Some(1280);
+        assert!(!edits_change_file(&small, &p720, false));
+
+        assert!(edits_change_file(&media(Some(120.0), Some("yuv420p")), &settings, false));
+        let mut fps30 = settings.clone();
+        fps30.max_fps = Some(30);
+        assert!(edits_change_file(&media(Some(60.0), Some("yuv420p")), &fps30, false));
+        assert!(edits_change_file(&media(Some(30.0), Some("yuv420p10le")), &settings, false));
     }
 
     #[test]
