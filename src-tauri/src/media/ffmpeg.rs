@@ -122,6 +122,7 @@ where
 
     let source = SourceInfo {
         video_bitrate_bps: media.video_bitrate_bps,
+        has_audio: Some(media.audio_track_count > 0),
     };
     let plan = plan_for_source(encode_duration, settings, source)?;
     let temp = temp_path(path);
@@ -683,7 +684,8 @@ async fn exact_edit_to<F>(
 where
     F: Fn(f64, f64, f64) + Send + Sync,
 {
-    let video_bps = source_video_bitrate_bps(media.size_bytes, media.duration_seconds, !mute);
+    let keep_audio = !mute && media.audio_track_count > 0;
+    let video_bps = source_video_bitrate_bps(media.size_bytes, media.duration_seconds, keep_audio);
     let args = exact_edit_args(input, output, video_bps, trim, mute, media.frame_rate);
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }

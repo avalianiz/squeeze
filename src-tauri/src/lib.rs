@@ -128,12 +128,14 @@ async fn preview_plan(
     duration_seconds: f64,
     settings: JobSettingsInput,
     source_video_bitrate_bps: Option<u64>,
+    source_has_audio: Option<bool>,
 ) -> Result<PlanPreview, AppError> {
     Ok(media::bitrate::preview_plan(
         duration_seconds,
         &CompressionSettings::from_input(&settings),
         media::bitrate::SourceInfo {
             video_bitrate_bps: source_video_bitrate_bps,
+            has_audio: source_has_audio,
         },
     ))
 }

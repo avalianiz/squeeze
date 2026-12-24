@@ -12,6 +12,18 @@ pub struct BitratePlan {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SourceInfo {
     pub video_bitrate_bps: Option<u64>,
+    /// None when unknown; audio is then budgeted as usual.
+    pub has_audio: Option<bool>,
+}
+
+/// A source with no audio track needs no audio budget.
+fn settings_for_source(settings: &CompressionSettings, source: SourceInfo) -> CompressionSettings {
+    let mut settings = settings.clone();
+    if source.has_audio == Some(false) {
+        settings.mute_audio = true;
+        settings.audio_bitrate_kbps = 0;
+    }
+    settings
 }
 
 const ABSOLUTE_MIN_VIDEO_BPS: u32 = 50_000;
@@ -57,7 +69,7 @@ pub fn plan_for_source(
     settings: &CompressionSettings,
     source: SourceInfo,
 ) -> Result<BitratePlan, AppError> {
-    let plan = plan_bitrates(duration_seconds, settings)?;
+    let plan = plan_bitrates(duration_seconds, &settings_for_source(settings, source))?;
     Ok(cap_to_source(plan, source))
 }
 
@@ -240,6 +252,7 @@ pub fn preview_plan(
     settings: &CompressionSettings,
     source: SourceInfo,
 ) -> PlanPreview {
+    let settings = &settings_for_source(settings, source);
     let audio_bitrate_bps = settings.effective_audio_bitrate_kbps().saturating_mul(1000);
     let duration_label = format_duration_short(duration_seconds);
     let target_label = format_target_mb(settings.target_size_bytes);
@@ -434,6 +447,7 @@ mod tests {
         let settings = CompressionSettings::with_target_bytes(10 * 1024 * 1024);
         let source = SourceInfo {
             video_bitrate_bps: Some(6_000_000),
+            has_audio: None,
         };
         let plan = plan_for_source(3.0, &settings, source).expect("plan");
         assert_eq!(plan.video_bitrate_bps, 6_000_000);
@@ -448,6 +462,7 @@ mod tests {
         let settings = CompressionSettings::with_target_bytes(10 * 1024 * 1024);
         let source = SourceInfo {
             video_bitrate_bps: Some(1_000_000),
+            has_audio: None,
         };
         let preview = preview_plan(3.0, &settings, source);
         let plan = plan_for_source(3.0, &settings, source).expect("plan");
@@ -456,6 +471,26 @@ mod tests {
         assert!(!preview.message.contains("10 MB"));
         // A low-bitrate source does not trigger a lower resolution hint.
         assert!(preview.suggested_fit_label.is_none());
+    }
+
+    #[test]
+    fn no_audio_track_means_no_audio_budget() {
+        let settings = CompressionSettings::default_target();
+        let silent = SourceInfo {
+            video_bitrate_bps: None,
+            has_audio: Some(false),
+        };
+        let with_audio = plan_for_source(60.0, &settings, SourceInfo::default()).expect("plan");
+        let without = plan_for_source(60.0, &settings, silent).expect("plan");
+        assert_eq!(with_audio.audio_bitrate_bps, 128_000);
+        assert_eq!(without.audio_bitrate_bps, 0);
+        assert_eq!(
+            without.video_bitrate_bps,
+            with_audio.video_bitrate_bps + 128_000
+        );
+        let preview = preview_plan(60.0, &settings, silent);
+        assert_eq!(preview.audio_bitrate_bps, 0);
+        assert_eq!(preview.video_bitrate_bps, Some(without.video_bitrate_bps));
     }
 
     #[test]
