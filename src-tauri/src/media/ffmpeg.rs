@@ -803,8 +803,12 @@ fn encode_args(
 fn video_filters(settings: &CompressionSettings, source_fps: Option<f64>) -> Vec<String> {
     let mut filters: Vec<String> = Vec::new();
     if let (Some(w), Some(h)) = (settings.max_width, settings.max_height) {
+        // The cap is a long side and a short side, so a portrait 1080x1920 at
+        // 720p becomes 720x1280 instead of 406x720.
+        let long = w.max(h);
+        let short = w.min(h);
         filters.push(format!(
-            "scale='min({w},iw)':'min({h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            "scale=w='if(gt(ih,iw),min({short},iw),min({long},iw))':h='if(gt(ih,iw),min({long},ih),min({short},ih))':force_original_aspect_ratio=decrease:force_divisible_by=2"
         ));
     } else if let Some(w) = settings.max_width {
         filters.push(format!("scale='min({w},iw)':-2"));
@@ -1101,6 +1105,22 @@ mod tests {
         assert!(!source_plays_everywhere(&media(Some(30.0), Some("yuv422p"))));
         assert!(!source_plays_everywhere(&media(None, Some("yuv420p"))));
         assert!(!source_plays_everywhere(&media(Some(30.0), None)));
+    }
+
+    #[test]
+    fn scale_caps_long_and_short_side() {
+        let mut settings = CompressionSettings::default_target();
+        settings.max_width = Some(1280);
+        settings.max_height = Some(720);
+        let filters = video_filters(&settings, Some(30.0));
+        assert_eq!(
+            filters,
+            ["scale=w='if(gt(ih,iw),min(720,iw),min(1280,iw))':h='if(gt(ih,iw),min(1280,ih),min(720,ih))':force_original_aspect_ratio=decrease:force_divisible_by=2"]
+        );
+        settings.max_width = Some(1920);
+        settings.max_height = Some(1080);
+        let filters = video_filters(&settings, Some(30.0));
+        assert!(filters[0].starts_with("scale=w='if(gt(ih,iw),min(1080,iw),min(1920,iw))'"));
     }
 
     #[test]
