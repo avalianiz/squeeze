@@ -1,0 +1,504 @@
+//! End-to-end checks of the encode pipeline.
+//!
+//! Clips are generated with a system ffmpeg (the bundled one has no lavfi or
+//! libx265) and processed with the BUNDLED ffmpeg, the one users run. Every
+//! test skips with a message when either is unavailable, so CI's empty
+//! placeholder sidecars don't break anything.
+//!
+//! Set SQUEEZE_TEST_FFMPEG to pick a system ffmpeg other than the one on PATH.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use squeeze_lib::media::{binaries, ffmpeg, ffprobe};
+use squeeze_lib::models::{
+    CompressResult, CompressionSettings, JobKind, Media, OutputMode, TrimRange,
+};
+
+const MB: u64 = 1024 * 1024;
+
+struct Env {
+    system_ffmpeg: PathBuf,
+    dir: PathBuf,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn runs(cmd: &mut Command) -> bool {
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+fn has_lavfi(ffmpeg: &Path) -> bool {
+    runs(Command::new(ffmpeg).args([
+        "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "nullsrc=d=0.1", "-f", "null", "-",
+    ]))
+}
+
+/// The first ffmpeg on PATH that has lavfi. Searched by hand because cargo
+/// puts target/debug on PATH for tests, and Tauri copies the stripped bundled
+/// ffmpeg there, so a plain Command::new("ffmpeg") would find that one.
+fn find_system_ffmpeg() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SQUEEZE_TEST_FFMPEG") {
+        let path = PathBuf::from(path);
+        return has_lavfi(&path).then_some(path);
+    }
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .filter(|candidate| candidate.is_file())
+        .find(|candidate| has_lavfi(candidate))
+}
+
+/// None (after printing why) when the test can't run here.
+fn setup(test: &str) -> Option<Env> {
+    let bundled_ok = ["ffmpeg", "ffprobe"].iter().all(|tool| {
+        binaries::find(tool)
+            .filter(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+            .map(|p| runs(Command::new(p).arg("-version")))
+            .unwrap_or(false)
+    });
+    if !bundled_ok {
+        eprintln!(
+            "skipping {test}: bundled ffmpeg/ffprobe missing or a placeholder (run npm run setup:ffmpeg)"
+        );
+        return None;
+    }
+
+    let Some(system_ffmpeg) = find_system_ffmpeg() else {
+        eprintln!(
+            "skipping {test}: no system ffmpeg with lavfi found on PATH (install ffmpeg or set SQUEEZE_TEST_FFMPEG)"
+        );
+        return None;
+    };
+
+    let dir = std::env::temp_dir().join(format!("squeeze-it-{test}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    Some(Env { system_ffmpeg, dir })
+}
+
+struct Clip<'a> {
+    name: &'a str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    seconds: f64,
+    audio: bool,
+    /// Extra output options, e.g. a codec or bitrate.
+    video_opts: &'a [&'a str],
+    /// Display rotation in degrees, applied by a second stream-copy pass.
+    rotation: Option<i32>,
+}
+
+impl Default for Clip<'_> {
+    fn default() -> Self {
+        Self {
+            name: "clip.mp4",
+            width: 1280,
+            height: 720,
+            fps: 30,
+            seconds: 3.0,
+            audio: true,
+            video_opts: &[],
+            rotation: None,
+        }
+    }
+}
+
+impl Env {
+    fn system(&self, args: &[String]) -> bool {
+        let out = Command::new(&self.system_ffmpeg)
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .args(args)
+            .output()
+            .expect("run system ffmpeg");
+        if !out.status.success() {
+            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+        }
+        out.status.success()
+    }
+
+    fn has_encoder(&self, name: &str) -> bool {
+        Command::new(&self.system_ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(name))
+            .unwrap_or(false)
+    }
+
+    fn make(&self, clip: Clip) -> PathBuf {
+        let path = self.dir.join(clip.name);
+        let raw = if clip.rotation.is_some() {
+            self.dir.join(format!("unrotated-{}", clip.name))
+        } else {
+            path.clone()
+        };
+        let d = format!("{:.3}", clip.seconds);
+        let mut args: Vec<String> = vec![
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("testsrc2=s={}x{}:r={}:d={d}", clip.width, clip.height, clip.fps),
+        ];
+        if clip.audio {
+            args.extend(["-f".into(), "lavfi".into(), "-i".into(), format!("sine=f=440:d={d}")]);
+        }
+        if clip.video_opts.is_empty() {
+            args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"].map(String::from));
+        } else {
+            args.extend(clip.video_opts.iter().map(|s| s.to_string()));
+        }
+        if clip.audio {
+            args.extend(["-c:a", "aac", "-shortest"].map(String::from));
+        }
+        args.push(raw.display().to_string());
+        assert!(self.system(&args), "couldn't generate {}", clip.name);
+
+        if let Some(deg) = clip.rotation {
+            let args: Vec<String> = vec![
+                "-display_rotation".into(),
+                deg.to_string(),
+                "-i".into(),
+                raw.display().to_string(),
+                "-c".into(),
+                "copy".into(),
+                path.display().to_string(),
+            ];
+            assert!(self.system(&args), "couldn't rotate {}", clip.name);
+        }
+        path
+    }
+
+    /// PSNR in dB between frame `at` of `a` and the first frame of `b`.
+    fn psnr_first_frame(&self, a: &Path, at: f64, b: &Path) -> f64 {
+        let fa = self.dir.join(format!("frame-{at}.png"));
+        let fb = self.dir.join("frame-out.png");
+        assert!(self.system(&[
+            "-i".into(),
+            a.display().to_string(),
+            "-ss".into(),
+            format!("{at:.3}"),
+            "-frames:v".into(),
+            "1".into(),
+            fa.display().to_string(),
+        ]));
+        assert!(self.system(&[
+            "-i".into(),
+            b.display().to_string(),
+            "-frames:v".into(),
+            "1".into(),
+            fb.display().to_string(),
+        ]));
+        let out = Command::new(&self.system_ffmpeg)
+            .args(["-hide_banner", "-i"])
+            .arg(&fa)
+            .arg("-i")
+            .arg(&fb)
+            .args(["-lavfi", "psnr", "-f", "null", "-"])
+            .output()
+            .expect("psnr");
+        let log = String::from_utf8_lossy(&out.stderr);
+        let avg = log
+            .split("average:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("psnr output");
+        if avg == "inf" {
+            f64::INFINITY
+        } else {
+            avg.parse().expect("psnr number")
+        }
+    }
+}
+
+async fn run(
+    path: &Path,
+    settings: &CompressionSettings,
+    kind: JobKind,
+    mode: OutputMode,
+    trim: Option<TrimRange>,
+) -> CompressResult {
+    ffmpeg::run_job(
+        path,
+        settings,
+        mode,
+        trim,
+        None,
+        kind,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("job failed: {e}"))
+}
+
+async fn squeeze(path: &Path, settings: &CompressionSettings) -> (CompressResult, Media) {
+    let result = run(path, settings, JobKind::Squeeze, OutputMode::CopyBeside, None).await;
+    let media = probe(&result.output_path).await;
+    (result, media)
+}
+
+async fn probe(path: impl AsRef<Path>) -> Media {
+    ffprobe::probe(path.as_ref()).await.expect("probe output")
+}
+
+fn settings(target_mb: u64) -> CompressionSettings {
+    CompressionSettings::with_target_bytes(target_mb * MB)
+}
+
+fn fps(media: &Media) -> f64 {
+    media.frame_rate.expect("frame rate")
+}
+
+fn assert_duration(media: &Media, expected: f64) {
+    assert!(
+        (media.duration_seconds - expected).abs() <= 0.15,
+        "duration {} != {expected}",
+        media.duration_seconds
+    );
+}
+
+#[tokio::test]
+async fn caps_120_fps_at_60() {
+    let Some(env) = setup("caps_120_fps_at_60") else { return };
+    let src = env.make(Clip {
+        fps: 120,
+        ..Clip::default()
+    });
+    // Fits the target already; the frame rate alone makes it re-encode.
+    let (result, out) = squeeze(&src, &settings(50)).await;
+    assert!(!result.skipped);
+    assert!((fps(&out) - 60.0).abs() < 0.5, "fps {}", fps(&out));
+    assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+    assert_eq!(out.audio_track_count, 1);
+    assert_duration(&out, 3.0);
+    assert!(result.output_size_bytes <= 50 * MB);
+}
+
+#[tokio::test]
+async fn keeps_30_fps_under_a_60_cap() {
+    let Some(env) = setup("keeps_30_fps_under_a_60_cap") else { return };
+    let src = env.make(Clip {
+        seconds: 4.0,
+        video_opts: &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "8M"],
+        ..Clip::default()
+    });
+    for max_fps in [None, Some(60)] {
+        let mut s = settings(1);
+        s.max_fps = max_fps;
+        let (result, out) = squeeze(&src, &s).await;
+        assert!(!result.skipped);
+        assert!((fps(&out) - 30.0).abs() < 0.5, "fps {} for {max_fps:?}", fps(&out));
+        assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+        assert_duration(&out, 4.0);
+        assert!(result.output_size_bytes <= MB);
+        std::fs::remove_file(&result.output_path).expect("clean up");
+    }
+}
+
+#[tokio::test]
+async fn ten_bit_hevc_becomes_8bit_h264() {
+    let Some(env) = setup("ten_bit_hevc_becomes_8bit_h264") else { return };
+    if !env.has_encoder("libx265") {
+        eprintln!("skipping ten_bit_hevc_becomes_8bit_h264: system ffmpeg has no libx265");
+        return;
+    }
+    let src = env.make(Clip {
+        video_opts: &["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params", "log-level=error"],
+        ..Clip::default()
+    });
+    assert_eq!(probe(&src).await.pix_fmt.as_deref(), Some("yuv420p10le"));
+
+    let (result, out) = squeeze(&src, &settings(50)).await;
+    assert!(!result.skipped, "10-bit under target must not be skipped");
+    assert_eq!(out.video_codec.as_deref(), Some("h264"));
+    assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+    assert_duration(&out, 3.0);
+
+    // A trim of a 10-bit source can't be a stream copy either.
+    let mut mute = settings(50);
+    mute.mute_audio = true;
+    let trimmed = run(&src, &mute, JobKind::Trim, OutputMode::CopyBeside, None).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(t.pix_fmt.as_deref(), Some("yuv420p"));
+    assert_eq!(t.video_codec.as_deref(), Some("h264"));
+    assert_eq!(t.audio_track_count, 0);
+}
+
+#[tokio::test]
+async fn portrait_720p_is_720x1280() {
+    let Some(env) = setup("portrait_720p_is_720x1280") else { return };
+    let src = env.make(Clip {
+        width: 1080,
+        height: 1920,
+        ..Clip::default()
+    });
+    let mut s = settings(50);
+    s.max_width = Some(1280);
+    s.max_height = Some(720);
+    let (result, out) = squeeze(&src, &s).await;
+    assert!(!result.skipped);
+    assert_eq!((out.width, out.height), (Some(720), Some(1280)));
+    assert_duration(&out, 3.0);
+}
+
+#[tokio::test]
+async fn rotated_clip_scales_by_how_it_displays() {
+    let Some(env) = setup("rotated_clip_scales_by_how_it_displays") else { return };
+    // Stored 1920x1080, shown as 1080x1920 portrait.
+    let src = env.make(Clip {
+        width: 1920,
+        height: 1080,
+        rotation: Some(90),
+        ..Clip::default()
+    });
+    let mut s = settings(50);
+    s.max_width = Some(1280);
+    s.max_height = Some(720);
+    let (result, out) = squeeze(&src, &s).await;
+    assert!(!result.skipped);
+    // ffmpeg rotates while decoding, so the output is upright portrait.
+    assert_eq!((out.width, out.height), (Some(720), Some(1280)));
+    assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+    assert_duration(&out, 3.0);
+}
+
+#[tokio::test]
+async fn mute_applies_to_files_under_target() {
+    let Some(env) = setup("mute_applies_to_files_under_target") else { return };
+    let src = env.make(Clip::default());
+    let mut s = settings(50);
+    s.mute_audio = true;
+    s.audio_bitrate_kbps = 0;
+    let (result, out) = squeeze(&src, &s).await;
+    assert!(!result.skipped, "mute must not be skipped");
+    assert_eq!(out.audio_track_count, 0);
+    assert_eq!(out.audio_codec, None);
+    assert_duration(&out, 3.0);
+
+    // And with nothing to change, a small file is still left alone.
+    let (plain, _) = squeeze(&src, &settings(50)).await;
+    assert!(plain.skipped);
+}
+
+#[tokio::test]
+async fn no_audio_source_fits_the_target() {
+    let Some(env) = setup("no_audio_source_fits_the_target") else { return };
+    // 20 s into 1 MB is about 400 kbps, so a 128 kbps audio reserve would
+    // be a third of the budget and easy to spot in the output size.
+    let src = env.make(Clip {
+        width: 640,
+        height: 360,
+        seconds: 20.0,
+        audio: false,
+        video_opts: &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "4M"],
+        ..Clip::default()
+    });
+    let (result, out) = squeeze(&src, &settings(1)).await;
+    assert!(!result.skipped);
+    assert_eq!(out.audio_track_count, 0);
+    assert!(result.output_size_bytes <= MB, "{} bytes", result.output_size_bytes);
+    assert!(
+        result.output_size_bytes > MB * 85 / 100,
+        "only {} bytes, budget probably still reserved for audio",
+        result.output_size_bytes
+    );
+    assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+    assert_duration(&out, 20.0);
+}
+
+#[tokio::test]
+async fn trim_from_the_middle() {
+    let Some(env) = setup("trim_from_the_middle") else { return };
+    // One keyframe every 10 s, so only a real decode can start at 4 s.
+    let src = env.make(Clip {
+        seconds: 10.0,
+        video_opts: &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "300", "-b:v", "2M"],
+        ..Clip::default()
+    });
+    let source_bytes = std::fs::metadata(&src).expect("source").len();
+    let range = TrimRange {
+        start_seconds: 4.0,
+        end_seconds: 7.0,
+    };
+
+    // Squeeze with a roomy target: must not inflate past the source's rate.
+    let result = run(
+        &src,
+        &settings(10),
+        JobKind::Squeeze,
+        OutputMode::CopyBeside,
+        Some(range.clone()),
+    )
+    .await;
+    let out = probe(&result.output_path).await;
+    assert_duration(&out, 3.0);
+    assert_eq!(out.audio_track_count, 1);
+    assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+    let share = source_bytes as f64 * 3.0 / 10.0;
+    assert!(
+        (result.output_size_bytes as f64) < share * 1.5,
+        "{} bytes for a 3 s slice of a {source_bytes} byte, 10 s file",
+        result.output_size_bytes
+    );
+    // The first frame is the one at 4 s, not a keyframe before it.
+    let here = env.psnr_first_frame(&src, 4.0, Path::new(&result.output_path));
+    let off = env.psnr_first_frame(&src, 3.5, Path::new(&result.output_path));
+    eprintln!("trim psnr: {here:.1} dB at 4 s, {off:.1} dB at 3.5 s");
+    assert!(here > 25.0 && here > off + 3.0, "psnr at 4 s {here}, at 3.5 s {off}");
+
+    // Trim job (exact cut) on the same span.
+    let trimmed = run(&src, &settings(10), JobKind::Trim, OutputMode::CopyBeside, Some(range)).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_duration(&t, 3.0);
+    assert_eq!(t.audio_track_count, 1);
+    assert_eq!(trimmed.note.as_deref(), Some("Exact cut (re-encoded)"));
+}
+
+#[tokio::test]
+async fn restores_backup_left_by_a_crash() {
+    let Some(env) = setup("restores_backup_left_by_a_crash") else { return };
+    let src = env.make(Clip {
+        fps: 120,
+        ..Clip::default()
+    });
+    // A crash right after the original became the backup.
+    let backup = env.dir.join("clip.squeeze-backup.mp4");
+    std::fs::rename(&src, &backup).expect("fake crash");
+
+    let result = run(&src, &settings(50), JobKind::Squeeze, OutputMode::Replace, None).await;
+    assert!(!backup.exists(), "backup should be gone after a good replace");
+    let out = probe(&result.output_path).await;
+    assert_eq!(Path::new(&result.output_path), src.as_path());
+    assert!((fps(&out) - 60.0).abs() < 0.5);
+}
+
+#[tokio::test]
+async fn keeps_backup_when_the_final_file_is_broken() {
+    let Some(env) = setup("keeps_backup_when_the_final_file_is_broken") else { return };
+    let src = env.make(Clip::default());
+    let backup = env.dir.join("clip.squeeze-backup.mp4");
+    std::fs::copy(&src, &backup).expect("backup");
+    // A half-written replacement at the original's path.
+    std::fs::write(&src, b"not a video").expect("broken final");
+
+    let err = ffmpeg::run_job(
+        &src,
+        &settings(50),
+        OutputMode::Replace,
+        None,
+        None,
+        JobKind::Squeeze,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+    )
+    .await;
+    assert!(err.is_err());
+    assert!(backup.exists(), "backup must survive when the final file is invalid");
+}

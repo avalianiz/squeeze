@@ -1,8 +1,12 @@
-mod error;
+// error, media and models are public only so tests/ can drive the pipeline.
+#[doc(hidden)]
+pub mod error;
 mod filesystem;
 mod jobs;
-mod media;
-mod models;
+#[doc(hidden)]
+pub mod media;
+#[doc(hidden)]
+pub mod models;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
