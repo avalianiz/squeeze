@@ -14,4 +14,8 @@ pub struct Media {
     pub pix_fmt: Option<String>,
     pub audio_codec: Option<String>,
     pub audio_track_count: usize,
+    /// Average video bitrate of the source, from the stream if ffprobe has it,
+    /// otherwise the file's average minus its audio.
+    #[serde(default)]
+    pub video_bitrate_bps: Option<u64>,
 }

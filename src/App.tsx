@@ -41,6 +41,8 @@ type Media = {
   frame_rate: number | null;
   video_codec: string | null;
   audio_codec: string | null;
+  audio_track_count?: number;
+  video_bitrate_bps?: number | null;
 };
 
 type JobStatus =
@@ -906,6 +908,7 @@ function App() {
       void invoke<PlanPreview>("preview_plan", {
         durationSeconds: duration,
         settings,
+        sourceVideoBitrateBps: media.video_bitrate_bps ?? null,
       })
         .then((plan) => {
           if (!cancelled) {

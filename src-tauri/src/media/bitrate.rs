@@ -1,9 +1,17 @@
 use crate::error::AppError;
 use crate::models::{CompressionSettings, PlanPreview};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitratePlan {
     pub video_bitrate_bps: u32,
     pub audio_bitrate_bps: u32,
+}
+
+/// What is known about the source when planning. Fields are optional so the
+/// preview still works before a probe.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SourceInfo {
+    pub video_bitrate_bps: Option<u64>,
 }
 
 const ABSOLUTE_MIN_VIDEO_BPS: u32 = 50_000;
@@ -38,6 +46,39 @@ pub fn plan_bitrates(
         video_bitrate_bps: video_bitrate,
         audio_bitrate_bps,
     })
+}
+
+/// The target-size plan, with video capped at the source's average bitrate.
+/// Re-encoding above the source's rate only makes the file bigger: a short
+/// trim with a roomy target used to come out several times the size of that
+/// part of the source.
+pub fn plan_for_source(
+    duration_seconds: f64,
+    settings: &CompressionSettings,
+    source: SourceInfo,
+) -> Result<BitratePlan, AppError> {
+    let plan = plan_bitrates(duration_seconds, settings)?;
+    Ok(cap_to_source(plan, source))
+}
+
+fn cap_to_source(plan: BitratePlan, source: SourceInfo) -> BitratePlan {
+    let Some(source_bps) = source.video_bitrate_bps else {
+        return plan;
+    };
+    let cap = source_bps
+        .max(ABSOLUTE_MIN_VIDEO_BPS as u64)
+        .min(u32::MAX as u64) as u32;
+    BitratePlan {
+        video_bitrate_bps: plan.video_bitrate_bps.min(cap),
+        ..plan
+    }
+}
+
+fn estimated_bytes(plan: &BitratePlan, duration_seconds: f64) -> u64 {
+    let bps = plan.video_bitrate_bps as f64
+        + plan.audio_bitrate_bps as f64
+        + CONTAINER_OVERHEAD_BPS as f64;
+    (bps * duration_seconds / 8.0).round() as u64
 }
 
 /// Splits the audio budget so extra tracks don't push the file past the target.
@@ -194,19 +235,33 @@ fn suggest_fit_for_bitrate(video_bps: u32, settings: &CompressionSettings) -> Op
     })
 }
 
-pub fn preview_plan(duration_seconds: f64, settings: &CompressionSettings) -> PlanPreview {
+pub fn preview_plan(
+    duration_seconds: f64,
+    settings: &CompressionSettings,
+    source: SourceInfo,
+) -> PlanPreview {
     let audio_bitrate_bps = settings.effective_audio_bitrate_kbps().saturating_mul(1000);
     let duration_label = format_duration_short(duration_seconds);
     let target_label = format_target_mb(settings.target_size_bytes);
 
     match plan_bitrates(duration_seconds, settings) {
-        Ok(plan) => {
+        Ok(target_plan) => {
+            let plan = cap_to_source(target_plan, source);
+            // Capped at the source, the file comes out under the target.
+            let size_label = if plan.video_bitrate_bps < target_plan.video_bitrate_bps {
+                format_target_mb(estimated_bytes(&plan, duration_seconds))
+            } else {
+                target_label.clone()
+            };
+
             let mut suggested_fit_label = None;
             let mut suggested_max_width = None;
             let mut suggested_max_height = None;
             let mut suggested_max_fps = None;
 
-            if let Some(fit) = suggest_fit_for_bitrate(plan.video_bitrate_bps, settings) {
+            // Judge quality on the target's bitrate: a low-bitrate source is
+            // not a reason to drop resolution.
+            if let Some(fit) = suggest_fit_for_bitrate(target_plan.video_bitrate_bps, settings) {
                 suggested_fit_label = Some(fit.label.to_string());
                 suggested_max_width = fit.max_width;
                 suggested_max_height = fit.max_height;
@@ -215,12 +270,12 @@ pub fn preview_plan(duration_seconds: f64, settings: &CompressionSettings) -> Pl
 
             let message = if let Some(ref label) = suggested_fit_label {
                 format!(
-                    "{duration_label} · about {} video · about {target_label}. Low for this resolution; try {label}.",
+                    "{duration_label} · about {} video · about {size_label}. Low for this resolution; try {label}.",
                     format_mbps(plan.video_bitrate_bps)
                 )
             } else {
                 format!(
-                    "{duration_label} · about {} video · about {target_label}",
+                    "{duration_label} · about {} video · about {size_label}",
                     format_mbps(plan.video_bitrate_bps)
                 )
             };
@@ -367,16 +422,46 @@ mod tests {
     #[test]
     fn preview_blocks_long_clip() {
         let settings = CompressionSettings::default_target();
-        let preview = preview_plan(60.0 * 60.0 * 3.0, &settings);
+        let preview = preview_plan(60.0 * 60.0 * 3.0, &settings, SourceInfo::default());
         assert!(!preview.ok);
         assert!(preview.squeeze_blocked);
         assert!(preview.suggested_mute || preview.suggested_target_mb.is_some());
     }
 
     #[test]
+    fn short_trim_never_exceeds_source_bitrate() {
+        // 3 s out of a 10 MB target would allow ~25 Mbps; the source has 6.
+        let settings = CompressionSettings::with_target_bytes(10 * 1024 * 1024);
+        let source = SourceInfo {
+            video_bitrate_bps: Some(6_000_000),
+        };
+        let plan = plan_for_source(3.0, &settings, source).expect("plan");
+        assert_eq!(plan.video_bitrate_bps, 6_000_000);
+        // A long clip is limited by the target as before.
+        let long = plan_for_source(60.0, &settings, source).expect("plan");
+        assert!(long.video_bitrate_bps < 6_000_000);
+        assert_eq!(long, plan_bitrates(60.0, &settings).expect("plan"));
+    }
+
+    #[test]
+    fn preview_matches_the_capped_plan() {
+        let settings = CompressionSettings::with_target_bytes(10 * 1024 * 1024);
+        let source = SourceInfo {
+            video_bitrate_bps: Some(1_000_000),
+        };
+        let preview = preview_plan(3.0, &settings, source);
+        let plan = plan_for_source(3.0, &settings, source).expect("plan");
+        assert_eq!(preview.video_bitrate_bps, Some(plan.video_bitrate_bps));
+        assert!(preview.message.contains("1.0 Mbps"));
+        assert!(!preview.message.contains("10 MB"));
+        // A low-bitrate source does not trigger a lower resolution hint.
+        assert!(preview.suggested_fit_label.is_none());
+    }
+
+    #[test]
     fn preview_ok_for_short_clip() {
         let settings = CompressionSettings::default_target();
-        let preview = preview_plan(14.0, &settings);
+        let preview = preview_plan(14.0, &settings, SourceInfo::default());
         assert!(preview.ok);
         assert!(!preview.squeeze_blocked);
         assert!(preview.message.contains("14s"));

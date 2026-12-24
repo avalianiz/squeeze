@@ -13,7 +13,9 @@ use crate::filesystem::output::{
     backup_path, beside_original_unique, replace_final_path, retry_temp_path, temp_path,
 };
 use crate::media::binaries;
-use crate::media::bitrate::{audio_track_bitrates, plan_bitrates, retry_plan, BitratePlan};
+use crate::media::bitrate::{
+    audio_track_bitrates, plan_for_source, retry_plan, BitratePlan, SourceInfo,
+};
 use crate::media::ffprobe;
 use crate::models::{
     CompressResult, CompressionSettings, JobKind, Media, OutputMode, TrimRange,
@@ -114,7 +116,10 @@ where
         });
     }
 
-    let plan = plan_bitrates(encode_duration, settings)?;
+    let source = SourceInfo {
+        video_bitrate_bps: media.video_bitrate_bps,
+    };
+    let plan = plan_for_source(encode_duration, settings, source)?;
     let temp = temp_path(path);
 
     encode_to(
@@ -1082,6 +1087,7 @@ mod tests {
             pix_fmt: pix_fmt.map(str::to_string),
             audio_codec: Some("aac".to_string()),
             audio_track_count: 1,
+            video_bitrate_bps: Some(8_000_000),
         }
     }
 
