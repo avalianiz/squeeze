@@ -9,6 +9,9 @@ pub struct Media {
     pub height: Option<u32>,
     pub frame_rate: Option<f64>,
     pub video_codec: Option<String>,
+    /// Pixel format of the first video stream, such as yuv420p or yuv420p10le.
+    #[serde(default)]
+    pub pix_fmt: Option<String>,
     pub audio_codec: Option<String>,
     pub audio_track_count: usize,
 }

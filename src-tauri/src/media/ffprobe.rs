@@ -101,6 +101,7 @@ fn media_from_probe(path: &Path, probe: FfprobeJson) -> Result<Media, AppError> 
                 .and_then(parse_frame_rate)
         }),
         video_codec: video.and_then(|stream| stream.codec_name.clone()),
+        pix_fmt: video.and_then(|stream| stream.pix_fmt.clone()),
         audio_codec: audio.and_then(|stream| stream.codec_name.clone()),
         audio_track_count: probe
             .streams
@@ -139,6 +140,7 @@ struct FfprobeStream {
     height: Option<u32>,
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
+    pix_fmt: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

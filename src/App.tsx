@@ -3020,15 +3020,20 @@ function App() {
                       >
                         {(
                           [
-                            ["unlimited", "Full"],
-                            ["60", "60"],
-                            ["30", "30"],
+                            [
+                              "unlimited",
+                              "Full",
+                              "Source framerate, capped at 60 fps so phones don't play it in slow motion",
+                            ],
+                            ["60", "60", "Up to 60 fps"],
+                            ["30", "30", "Up to 30 fps"],
                           ] as const
-                        ).map(([value, label]) => (
+                        ).map(([value, label, help]) => (
                           <button
                             key={value}
                             type="button"
                             role="radio"
+                            title={help}
                             className={`segment-item${fpsCap === value ? " is-selected" : ""}`}
                             aria-checked={fpsCap === value}
                             onClick={() => setFpsCap(value)}

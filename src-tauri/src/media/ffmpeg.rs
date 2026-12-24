@@ -19,6 +19,10 @@ use crate::models::{
     CompressResult, CompressionSettings, JobKind, Media, OutputMode, TrimRange,
 };
 
+/// Used when the user picks "Full". Phones play high frame rate clips as slow
+/// motion, so even "Full" stops at 60.
+pub const DEFAULT_FPS_CAP: u32 = 60;
+
 pub async fn run_job<F>(
     path: &Path,
     settings: &CompressionSettings,
@@ -119,6 +123,7 @@ where
         encode_duration,
         active_trim,
         media.audio_track_count,
+        media.frame_rate,
         cancel.clone(),
         &on_progress,
     )
@@ -146,6 +151,7 @@ where
             encode_duration,
             active_trim,
             media.audio_track_count,
+            media.frame_rate,
             cancel.clone(),
             &on_progress,
         )
@@ -277,10 +283,13 @@ where
     // span at the source bitrate (no target-size squeeze). A cut that starts
     // after 0 is re-encoded immediately, because a keyframe seek can return
     // the right length from the wrong part of the file.
-    let copy_is_safe = active_trim
-        .as_ref()
-        .map(|range| range.start_seconds <= 0.05)
-        .unwrap_or(true);
+    // A copy also keeps the source's frame rate and pixel format, so it is only
+    // safe when those already play everywhere.
+    let copy_is_safe = source_plays_everywhere(&media)
+        && active_trim
+            .as_ref()
+            .map(|range| range.start_seconds <= 0.05)
+            .unwrap_or(true);
 
     let mut exact = false;
     let mut copied = false;
@@ -496,6 +505,36 @@ async fn output_matches(
     duration_matches(requested, probed.duration_seconds)
 }
 
+/// 8-bit 4:2:0 at no more than 60 fps. Anything else gets re-encoded so phones
+/// can hardware decode it and don't play it as slow motion.
+fn source_plays_everywhere(media: &Media) -> bool {
+    let fps_ok = media
+        .frame_rate
+        .map(|fps| !exceeds_fps_cap(fps, DEFAULT_FPS_CAP))
+        .unwrap_or(false);
+    fps_ok && is_8bit_420(media.pix_fmt.as_deref())
+}
+
+fn is_8bit_420(pix_fmt: Option<&str>) -> bool {
+    matches!(pix_fmt, Some("yuv420p") | Some("yuvj420p"))
+}
+
+fn exceeds_fps_cap(source_fps: f64, cap: u32) -> bool {
+    source_fps > cap as f64 + 0.01
+}
+
+/// Never raises the frame rate. The probed average decides whether to add the
+/// filter at all, because variable frame rate phone clips can report a bogus
+/// r_frame_rate (what the filter's source_fps sees). The min() is the fallback
+/// for when ffprobe gave no rate.
+fn fps_filter(max_fps: Option<u32>, source_fps: Option<f64>) -> Option<String> {
+    let cap = max_fps.unwrap_or(DEFAULT_FPS_CAP);
+    match source_fps {
+        Some(fps) if !exceeds_fps_cap(fps, cap) => None,
+        _ => Some(format!("fps='min(source_fps,{cap})'")),
+    }
+}
+
 fn duration_matches(requested: f64, actual: f64) -> bool {
     (actual - requested).abs() <= 0.35
 }
@@ -581,7 +620,7 @@ where
     F: Fn(f64, f64, f64) + Send + Sync,
 {
     let video_bps = source_video_bitrate_bps(media.size_bytes, media.duration_seconds, !mute);
-    let args = exact_edit_args(input, output, video_bps, trim, mute);
+    let args = exact_edit_args(input, output, video_bps, trim, mute, media.frame_rate);
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }
 
@@ -591,6 +630,7 @@ fn exact_edit_args(
     video_bps: u64,
     trim: Option<&TrimRange>,
     mute: bool,
+    source_fps: Option<f64>,
 ) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
     if let Some(range) = trim {
@@ -629,6 +669,11 @@ fn exact_edit_args(
         "yuv420p".to_string(),
     ]);
 
+    if let Some(fps) = fps_filter(None, source_fps) {
+        args.push("-vf".to_string());
+        args.push(fps);
+    }
+
     if !mute {
         args.extend([
             "-c:a".to_string(),
@@ -657,6 +702,7 @@ async fn encode_to<F>(
     duration_seconds: f64,
     trim: Option<&TrimRange>,
     audio_tracks: usize,
+    source_fps: Option<f64>,
     cancel: Arc<AtomicBool>,
     on_progress: &F,
 ) -> Result<(), AppError>
@@ -667,7 +713,7 @@ where
         let _ = std::fs::remove_file(output);
     }
 
-    let args = encode_args(input, output, settings, plan, trim, audio_tracks);
+    let args = encode_args(input, output, settings, plan, trim, audio_tracks, source_fps);
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }
 
@@ -678,6 +724,7 @@ fn encode_args(
     plan: &BitratePlan,
     trim: Option<&TrimRange>,
     audio_tracks: usize,
+    source_fps: Option<f64>,
 ) -> Vec<String> {
     let video_b = plan.video_bitrate_bps.to_string();
     let mute = settings.mute_audio || plan.audio_bitrate_bps == 0;
@@ -718,6 +765,8 @@ fn encode_args(
         plan.video_bitrate_bps.to_string(),
         "-bufsize".to_string(),
         (plan.video_bitrate_bps * 2).to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
     ]);
 
     if !mute {
@@ -740,7 +789,7 @@ fn encode_args(
         "pipe:1".to_string(),
     ]);
 
-    let filters = video_filters(settings);
+    let filters = video_filters(settings, source_fps);
     if !filters.is_empty() {
         args.push("-vf".to_string());
         args.push(filters.join(","));
@@ -751,7 +800,7 @@ fn encode_args(
     args
 }
 
-fn video_filters(settings: &CompressionSettings) -> Vec<String> {
+fn video_filters(settings: &CompressionSettings, source_fps: Option<f64>) -> Vec<String> {
     let mut filters: Vec<String> = Vec::new();
     if let (Some(w), Some(h)) = (settings.max_width, settings.max_height) {
         filters.push(format!(
@@ -762,8 +811,8 @@ fn video_filters(settings: &CompressionSettings) -> Vec<String> {
     } else if let Some(h) = settings.max_height {
         filters.push(format!("scale=-2:'min({h},ih)'"));
     }
-    if let Some(fps) = settings.max_fps {
-        filters.push(format!("fps={fps}"));
+    if let Some(fps) = fps_filter(settings.max_fps, source_fps) {
+        filters.push(fps);
     }
     filters
 }
@@ -934,6 +983,7 @@ mod tests {
             &plan(2_000_000, 128_000),
             None,
             1,
+            Some(30.0),
         );
         assert_eq!(arg_after(&args, "-i"), Some("in.mp4"));
         assert_eq!(arg_after(&args, "-c:v"), Some("libx264"));
@@ -955,6 +1005,7 @@ mod tests {
             &plan(2_000_000, 0),
             None,
             1,
+            Some(30.0),
         );
         assert!(args.iter().any(|a| a == "-an"));
         assert!(!args.iter().any(|a| a == "-c:a"));
@@ -970,9 +1021,86 @@ mod tests {
             &plan(2_000_000, 128_000),
             Some(&trim(5.0, 8.0)),
             1,
+            Some(30.0),
         );
         assert_eq!(arg_after(&args, "-ss"), Some("5.000"));
         assert_eq!(arg_after(&args, "-t"), Some("3.000"));
+    }
+
+    fn media(fps: Option<f64>, pix_fmt: Option<&str>) -> Media {
+        Media {
+            path: "in.mp4".to_string(),
+            duration_seconds: 10.0,
+            size_bytes: 10_000_000,
+            width: Some(1920),
+            height: Some(1080),
+            frame_rate: fps,
+            video_codec: Some("h264".to_string()),
+            pix_fmt: pix_fmt.map(str::to_string),
+            audio_codec: Some("aac".to_string()),
+            audio_track_count: 1,
+        }
+    }
+
+    #[test]
+    fn fps_is_capped_but_never_raised() {
+        assert_eq!(fps_filter(None, Some(30.0)), None);
+        assert_eq!(fps_filter(None, Some(59.94)), None);
+        assert_eq!(fps_filter(None, Some(60.0)), None);
+        assert_eq!(
+            fps_filter(None, Some(120.0)).as_deref(),
+            Some("fps='min(source_fps,60)'")
+        );
+        assert_eq!(
+            fps_filter(Some(30), Some(60.0)).as_deref(),
+            Some("fps='min(source_fps,30)'")
+        );
+        assert_eq!(fps_filter(Some(30), Some(24.0)), None);
+        // Unknown rate: the expression keeps it from going up.
+        assert_eq!(
+            fps_filter(None, None).as_deref(),
+            Some("fps='min(source_fps,60)'")
+        );
+    }
+
+    #[test]
+    fn encode_args_force_yuv420p_and_cap_fps() {
+        let settings = CompressionSettings::default_target();
+        let args = encode_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &settings,
+            &plan(2_000_000, 128_000),
+            None,
+            1,
+            Some(120.0),
+        );
+        assert_eq!(arg_after(&args, "-pix_fmt"), Some("yuv420p"));
+        assert_eq!(arg_after(&args, "-vf"), Some("fps='min(source_fps,60)'"));
+    }
+
+    #[test]
+    fn exact_args_cap_fps() {
+        let args = exact_edit_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            3_000_000,
+            None,
+            true,
+            Some(120.0),
+        );
+        assert_eq!(arg_after(&args, "-vf"), Some("fps='min(source_fps,60)'"));
+    }
+
+    #[test]
+    fn copy_only_for_8bit_420_at_60_or_less() {
+        assert!(source_plays_everywhere(&media(Some(30.0), Some("yuv420p"))));
+        assert!(source_plays_everywhere(&media(Some(60.0), Some("yuvj420p"))));
+        assert!(!source_plays_everywhere(&media(Some(120.0), Some("yuv420p"))));
+        assert!(!source_plays_everywhere(&media(Some(30.0), Some("yuv420p10le"))));
+        assert!(!source_plays_everywhere(&media(Some(30.0), Some("yuv422p"))));
+        assert!(!source_plays_everywhere(&media(None, Some("yuv420p"))));
+        assert!(!source_plays_everywhere(&media(Some(30.0), None)));
     }
 
     #[test]
@@ -997,6 +1125,7 @@ mod tests {
             3_000_000,
             Some(&trim(2.0, 4.0)),
             false,
+            Some(30.0),
         );
         assert!(pos(&args, "-ss") < pos(&args, "-i"));
         assert_eq!(arg_after(&args, "-pix_fmt"), Some("yuv420p"));
