@@ -38,6 +38,10 @@ pub async fn run_job<F>(
 where
     F: Fn(f64, f64, f64) + Send + Sync,
 {
+    // Before anything looks at `path`: a crash mid-replace leaves the video
+    // only as its .squeeze-backup, and the job would fail as "not found".
+    recover_orphaned_backup(path, output_name.as_deref()).await?;
+
     match kind {
         JobKind::Squeeze => {
             compress_job(
@@ -407,8 +411,7 @@ fn finalize_replace(
     let final_path = replace_final_path(original, output_name);
     let backup = backup_path(original);
 
-    recover_orphaned_backup(original, &final_path, &backup)?;
-
+    // Left over from a crash that recovery couldn't settle safely.
     if backup.exists() {
         let _ = std::fs::remove_file(temp);
         return Err(AppError::OutputAlreadyExists(backup.display().to_string()));
@@ -455,43 +458,60 @@ fn finalize_replace(
     Ok(final_path)
 }
 
-// Recover .squeeze-backup.* left by a crashed replace.
-fn recover_orphaned_backup(
-    original: &Path,
-    final_path: &Path,
-    backup: &Path,
-) -> Result<(), AppError> {
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    /// The video only exists as the backup: put it back.
+    Restore,
+    /// The replacement landed at the original's path and plays: the backup
+    /// is the old original and can go.
+    DeleteBackup,
+    /// Anything else. Keep the backup; finalize_replace refuses to overwrite it.
+    Keep,
+}
+
+fn recovery_action(original_exists: bool, final_is_original: bool, original_valid: bool) -> Recovery {
+    if !original_exists {
+        Recovery::Restore
+    } else if final_is_original && original_valid {
+        Recovery::DeleteBackup
+    } else {
+        Recovery::Keep
+    }
+}
+
+/// Settles a .squeeze-backup.* left by a crashed replace. A backup is only
+/// deleted when a valid final file is in place.
+async fn recover_orphaned_backup(original: &Path, output_name: Option<&str>) -> Result<(), AppError> {
+    let backup = backup_path(original);
     if !backup.exists() {
         return Ok(());
     }
 
-    if final_path.exists() && final_path != backup {
-        std::fs::remove_file(backup).map_err(|e| {
-            AppError::Io(format!(
-                "couldn't remove leftover backup {}: {e}",
-                backup.display()
-            ))
-        })?;
-        return Ok(());
-    }
+    let original_exists = original.exists();
+    let final_is_original = same_path(
+        &replace_final_path(original, output_name).to_string_lossy(),
+        &original.to_string_lossy(),
+    );
+    let original_valid = original_exists
+        && final_is_original
+        && ffprobe::probe(original).await.is_ok();
 
-    if !original.exists() || original == backup {
-        std::fs::rename(backup, original).map_err(|e| {
+    match recovery_action(original_exists, final_is_original, original_valid) {
+        Recovery::Restore => std::fs::rename(&backup, original).map_err(|e| {
             AppError::Io(format!(
                 "couldn't restore backup {} to {}: {e}",
                 backup.display(),
                 original.display()
             ))
-        })?;
-        return Ok(());
+        }),
+        Recovery::DeleteBackup => std::fs::remove_file(&backup).map_err(|e| {
+            AppError::Io(format!(
+                "couldn't remove leftover backup {}: {e}",
+                backup.display()
+            ))
+        }),
+        Recovery::Keep => Ok(()),
     }
-
-    std::fs::remove_file(backup).map_err(|e| {
-        AppError::Io(format!(
-            "couldn't remove leftover backup {}: {e}",
-            backup.display()
-        ))
-    })
 }
 
 async fn output_matches(
@@ -1202,6 +1222,19 @@ mod tests {
         fps30.max_fps = Some(30);
         assert!(edits_change_file(&media(Some(60.0), Some("yuv420p")), &fps30, false));
         assert!(edits_change_file(&media(Some(30.0), Some("yuv420p10le")), &settings, false));
+    }
+
+    #[test]
+    fn backup_deleted_only_beside_a_valid_final() {
+        // Crash after the original became the backup.
+        assert_eq!(recovery_action(false, true, false), Recovery::Restore);
+        assert_eq!(recovery_action(false, false, false), Recovery::Restore);
+        // Crash after the replacement landed at the original's path.
+        assert_eq!(recovery_action(true, true, true), Recovery::DeleteBackup);
+        // Something is there but it doesn't probe as a video.
+        assert_eq!(recovery_action(true, true, false), Recovery::Keep);
+        // The final went elsewhere, so whatever is at the path isn't ours.
+        assert_eq!(recovery_action(true, false, false), Recovery::Keep);
     }
 
     #[test]
