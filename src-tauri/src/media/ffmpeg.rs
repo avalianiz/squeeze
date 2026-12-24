@@ -773,15 +773,18 @@ fn encode_args(
     let video_b = plan.video_bitrate_bps.to_string();
     let mute = settings.mute_audio || plan.audio_bitrate_bps == 0;
 
-    let mut args = vec![
-        "-y".to_string(),
-        "-i".to_string(),
-        input.display().to_string(),
-    ];
+    let mut args = vec!["-y".to_string()];
 
+    // Seeking on the input skips straight to the cut instead of decoding from
+    // the start. While transcoding it is still frame accurate.
     if let Some(range) = trim {
         args.push("-ss".to_string());
         args.push(format!("{:.3}", range.start_seconds));
+    }
+
+    args.extend(["-i".to_string(), input.display().to_string()]);
+
+    if let Some(range) = trim {
         args.push("-t".to_string());
         args.push(format!("{:.3}", range.duration()));
     }
@@ -1060,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_args_trim_has_length() {
+    fn encode_args_seek_on_input() {
         let settings = CompressionSettings::default_target();
         let args = encode_args(
             Path::new("in.mp4"),
@@ -1073,6 +1076,8 @@ mod tests {
         );
         assert_eq!(arg_after(&args, "-ss"), Some("5.000"));
         assert_eq!(arg_after(&args, "-t"), Some("3.000"));
+        assert!(pos(&args, "-ss") < pos(&args, "-i"));
+        assert!(pos(&args, "-t") > pos(&args, "-i"));
     }
 
     fn media(fps: Option<f64>, pix_fmt: Option<&str>) -> Media {
