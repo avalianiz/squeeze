@@ -523,6 +523,11 @@ async fn copy_edit_to<F>(
 where
     F: Fn(f64, f64, f64) + Send + Sync,
 {
+    let args = copy_edit_args(input, output, trim, mute);
+    run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
+}
+
+fn copy_edit_args(input: &Path, output: &Path, trim: Option<&TrimRange>, mute: bool) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
 
     if let Some(range) = trim {
@@ -559,8 +564,7 @@ where
         "pipe:1".to_string(),
         output.display().to_string(),
     ]);
-
-    run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
+    args
 }
 
 async fn exact_edit_to<F>(
@@ -577,7 +581,17 @@ where
     F: Fn(f64, f64, f64) + Send + Sync,
 {
     let video_bps = source_video_bitrate_bps(media.size_bytes, media.duration_seconds, !mute);
+    let args = exact_edit_args(input, output, video_bps, trim, mute);
+    run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
+}
 
+fn exact_edit_args(
+    input: &Path,
+    output: &Path,
+    video_bps: u64,
+    trim: Option<&TrimRange>,
+    mute: bool,
+) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
     if let Some(range) = trim {
         // Input seek plus a decode is frame-accurate, unlike a stream copy.
@@ -632,8 +646,7 @@ where
         "pipe:1".to_string(),
         output.display().to_string(),
     ]);
-
-    run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
+    args
 }
 
 async fn encode_to<F>(
@@ -654,6 +667,18 @@ where
         let _ = std::fs::remove_file(output);
     }
 
+    let args = encode_args(input, output, settings, plan, trim, audio_tracks);
+    run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
+}
+
+fn encode_args(
+    input: &Path,
+    output: &Path,
+    settings: &CompressionSettings,
+    plan: &BitratePlan,
+    trim: Option<&TrimRange>,
+    audio_tracks: usize,
+) -> Vec<String> {
     let video_b = plan.video_bitrate_bps.to_string();
     let mute = settings.mute_audio || plan.audio_bitrate_bps == 0;
 
@@ -715,6 +740,18 @@ where
         "pipe:1".to_string(),
     ]);
 
+    let filters = video_filters(settings);
+    if !filters.is_empty() {
+        args.push("-vf".to_string());
+        args.push(filters.join(","));
+    }
+
+    args.push(output.display().to_string());
+
+    args
+}
+
+fn video_filters(settings: &CompressionSettings) -> Vec<String> {
     let mut filters: Vec<String> = Vec::new();
     if let (Some(w), Some(h)) = (settings.max_width, settings.max_height) {
         filters.push(format!(
@@ -728,14 +765,7 @@ where
     if let Some(fps) = settings.max_fps {
         filters.push(format!("fps={fps}"));
     }
-    if !filters.is_empty() {
-        args.push("-vf".to_string());
-        args.push(filters.join(","));
-    }
-
-    args.push(output.display().to_string());
-
-    run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
+    filters
 }
 
 async fn run_ffmpeg<F>(
@@ -865,7 +895,114 @@ fn parse_hms(value: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{duration_matches, source_video_bitrate_bps};
+    use std::path::Path;
+
+    use super::*;
+
+    fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+    }
+
+    fn pos(args: &[String], flag: &str) -> usize {
+        args.iter().position(|a| a == flag).expect(flag)
+    }
+
+    fn plan(video: u32, audio: u32) -> BitratePlan {
+        BitratePlan {
+            video_bitrate_bps: video,
+            audio_bitrate_bps: audio,
+        }
+    }
+
+    fn trim(start: f64, end: f64) -> TrimRange {
+        TrimRange {
+            start_seconds: start,
+            end_seconds: end,
+        }
+    }
+
+    #[test]
+    fn encode_args_basic_shape() {
+        let settings = CompressionSettings::default_target();
+        let args = encode_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &settings,
+            &plan(2_000_000, 128_000),
+            None,
+            1,
+        );
+        assert_eq!(arg_after(&args, "-i"), Some("in.mp4"));
+        assert_eq!(arg_after(&args, "-c:v"), Some("libx264"));
+        assert_eq!(arg_after(&args, "-b:v"), Some("2000000"));
+        assert_eq!(arg_after(&args, "-bufsize"), Some("4000000"));
+        assert_eq!(arg_after(&args, "-b:a:0"), Some("128000"));
+        assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
+        assert!(!args.iter().any(|a| a == "-an"));
+    }
+
+    #[test]
+    fn encode_args_mute_drops_audio() {
+        let mut settings = CompressionSettings::default_target();
+        settings.mute_audio = true;
+        let args = encode_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &settings,
+            &plan(2_000_000, 0),
+            None,
+            1,
+        );
+        assert!(args.iter().any(|a| a == "-an"));
+        assert!(!args.iter().any(|a| a == "-c:a"));
+    }
+
+    #[test]
+    fn encode_args_trim_has_length() {
+        let settings = CompressionSettings::default_target();
+        let args = encode_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &settings,
+            &plan(2_000_000, 128_000),
+            Some(&trim(5.0, 8.0)),
+            1,
+        );
+        assert_eq!(arg_after(&args, "-ss"), Some("5.000"));
+        assert_eq!(arg_after(&args, "-t"), Some("3.000"));
+    }
+
+    #[test]
+    fn copy_args_seek_before_input() {
+        let args = copy_edit_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            Some(&trim(0.0, 3.0)),
+            true,
+        );
+        assert!(pos(&args, "-ss") < pos(&args, "-i"));
+        assert!(pos(&args, "-t") > pos(&args, "-i"));
+        assert_eq!(arg_after(&args, "-c"), Some("copy"));
+        assert!(args.iter().any(|a| a == "-an"));
+    }
+
+    #[test]
+    fn exact_args_reencode_yuv420p() {
+        let args = exact_edit_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            3_000_000,
+            Some(&trim(2.0, 4.0)),
+            false,
+        );
+        assert!(pos(&args, "-ss") < pos(&args, "-i"));
+        assert_eq!(arg_after(&args, "-pix_fmt"), Some("yuv420p"));
+        assert_eq!(arg_after(&args, "-b:v"), Some("3000000"));
+        assert_eq!(arg_after(&args, "-c:a"), Some("aac"));
+    }
 
     #[test]
     fn copy_must_match_requested_length() {
