@@ -370,7 +370,7 @@ where
     on_progress(duration, duration, 100.0);
 
     let note = if exact && active_trim.is_some() {
-        Some("Exact cut at the original quality".to_string())
+        Some("Exact cut (re-encoded)".to_string())
     } else {
         None
     };
