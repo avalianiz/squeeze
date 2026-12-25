@@ -127,6 +127,7 @@ where
         video_codec: media.video_codec.as_deref(),
     };
     let plan = plan_for_source(encode_duration, settings, source)?;
+    check_replace_possible(path, output_mode, output_name)?;
     let temp = temp_path(path);
 
     encode_to(
@@ -289,6 +290,7 @@ where
         .as_ref()
         .map(TrimRange::duration)
         .unwrap_or(media.duration_seconds);
+    check_replace_possible(path, output_mode, output_name)?;
     let temp = temp_path(path);
 
     // A stream copy can only cut on keyframes. Short clips often have one
@@ -406,6 +408,36 @@ fn finalize_output(
     }
 }
 
+/// Why a replace can't happen, if it can't. Checked before encoding too, so a
+/// long encode isn't thrown away at the end.
+fn replace_blocker(original: &Path, output_name: Option<&str>) -> Option<AppError> {
+    let backup = backup_path(original);
+    // Left over from a crash that recovery couldn't settle safely.
+    if backup.exists() {
+        return Some(AppError::LeftoverBackup(backup.display().to_string()));
+    }
+    let final_path = replace_final_path(original, output_name);
+    let replaces_in_place = same_path(&final_path.to_string_lossy(), &original.to_string_lossy());
+    if !replaces_in_place && final_path.exists() {
+        return Some(AppError::OutputAlreadyExists(final_path.display().to_string()));
+    }
+    None
+}
+
+fn check_replace_possible(
+    path: &Path,
+    output_mode: OutputMode,
+    output_name: Option<&str>,
+) -> Result<(), AppError> {
+    if output_mode != OutputMode::Replace {
+        return Ok(());
+    }
+    match replace_blocker(path, output_name) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 fn finalize_replace(
     original: &Path,
     temp: &Path,
@@ -414,10 +446,9 @@ fn finalize_replace(
     let final_path = replace_final_path(original, output_name);
     let backup = backup_path(original);
 
-    // Left over from a crash that recovery couldn't settle safely.
-    if backup.exists() {
+    if let Some(err) = replace_blocker(original, output_name) {
         let _ = std::fs::remove_file(temp);
-        return Err(AppError::LeftoverBackup(backup.display().to_string()));
+        return Err(err);
     }
 
     if same_path(
@@ -437,13 +468,6 @@ fn finalize_replace(
 
         let _ = std::fs::remove_file(&backup);
         return Ok(final_path);
-    }
-
-    if final_path.exists() {
-        let _ = std::fs::remove_file(temp);
-        return Err(AppError::OutputAlreadyExists(
-            final_path.display().to_string(),
-        ));
     }
 
     std::fs::rename(original, &backup).map_err(|e| {
@@ -1468,5 +1492,27 @@ mod tests {
             &[],
         );
         assert_eq!(arg_after(&exact, "-fps_mode"), Some("passthrough"));
+    }
+
+    #[test]
+    fn replace_blockers_are_known_before_encoding() {
+        let dir = std::env::temp_dir().join(format!("squeeze-blocker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mov = dir.join("clip.mov");
+        std::fs::write(&mov, b"source").unwrap();
+
+        let free = check_replace_possible(&mov, OutputMode::Replace, None).is_ok();
+        // Replacing clip.mov writes clip.mp4, so an existing one is in the way.
+        std::fs::write(dir.join("clip.mp4"), b"someone else's").unwrap();
+        let taken = check_replace_possible(&mov, OutputMode::Replace, None);
+        let copy_beside_ok = check_replace_possible(&mov, OutputMode::CopyBeside, None).is_ok();
+        std::fs::write(backup_path(&mov), b"older original").unwrap();
+        let leftover = check_replace_possible(&mov, OutputMode::Replace, None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(free);
+        assert!(matches!(taken, Err(AppError::OutputAlreadyExists(_))), "{taken:?}");
+        assert!(copy_beside_ok);
+        assert!(matches!(leftover, Err(AppError::LeftoverBackup(_))), "{leftover:?}");
     }
 }
