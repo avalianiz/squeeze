@@ -18,7 +18,7 @@ npm run setup:ffmpeg
 npm run tauri dev
 ```
 
-`npm run setup:ffmpeg` downloads the prebuilt FFmpeg sidecars. A local production build is `npm run tauri build`.
+`npm run setup:ffmpeg` downloads the prebuilt FFmpeg sidecars from the release named in `scripts/ffmpeg/sidecars.lock` and checks their sha256. To build the Linux or Windows sidecars from source instead, run `npm run setup:ffmpeg -- --build` (Windows needs Git Bash and Docker Desktop) or `bash scripts/ffmpeg/docker-build.sh`. A local production build is `npm run tauri build`.
 
 Before you push a `v*` release tag, run:
 
@@ -44,10 +44,10 @@ Commit the updated `NOTICES.txt` with the lockfile change.
 
 - Pull requests run the typecheck, frontend build, notices check and Rust tests.
 - App installers are built only when a `v*` tag is pushed (or when the Release workflow is run by hand from that tag).
-- FFmpeg sidecars are built only when someone runs the Build FFmpeg sidecars workflow by hand. Run it when `scripts/ffmpeg/` changes, then use the new `ffmpeg-sidecars-*` release from `npm run setup:ffmpeg`.
+- FFmpeg sidecars are built only when someone runs the Build FFmpeg sidecars workflow by hand. Run it when `scripts/ffmpeg/` changes. It tests every build on its own OS before it publishes an `ffmpeg-sidecars-*` release. Then run `scripts/ffmpeg/lock-sidecars.sh <tag>` and commit `scripts/ffmpeg/sidecars.lock`: app builds, CI and `npm run setup:ffmpeg` only use the locked release. A release stops if the locked sidecars lack a component that `scripts/ffmpeg/configure-flags.sh` asks for.
 
 Don't push a `v*` tag to try a build. If it builds, it goes out to everyone.
 
 ## License
 
-Your contributions are licensed under the MIT License that covers Squeeze's own code. The bundled FFmpeg and x264 binaries remain under the GPL. See `LICENSE` and `NOTICES.txt`.
+Your contributions are licensed under the MIT License that covers Squeeze's own code. The bundled FFmpeg and x264 binaries remain under the GPL, with dav1d and zlib under their own licenses. See `LICENSE` and `NOTICES.txt`.
