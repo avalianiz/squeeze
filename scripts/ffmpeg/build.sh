@@ -71,7 +71,7 @@ fetch_pinned() {
   [[ "$depth" != "full" ]] && depth_args=(--depth "$depth")
   local attempt
   for attempt in 1 2 3; do
-    if git -C "$dir" fetch -q "${depth_args[@]}" origin "$commit"; then
+    if git -C "$dir" fetch -q ${depth_args[@]+"${depth_args[@]}"} origin "$commit"; then
       break
     fi
     [[ "$attempt" == 3 ]] && { echo "error: could not fetch $commit from $url" >&2; exit 1; }
@@ -133,7 +133,7 @@ build_dav1d() {
   [[ -n "$cross_file" ]] && cross_args=(--cross-file "$cross_file")
   echo "Configuring dav1d..."
   meson setup "$build_dir" dav1d \
-    "${cross_args[@]}" \
+    ${cross_args[@]+"${cross_args[@]}"} \
     --prefix="$prefix" \
     --libdir=lib \
     --buildtype=release \
