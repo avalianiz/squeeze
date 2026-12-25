@@ -181,6 +181,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # The app's ffmpeg arguments need the components in configure-flags.sh.
+      # An older sidecar release would build fine and then fail every encode.
+      # The Intel Mac binary comes from the same flags and cannot run here.
+      - name: Sidecar has what the app needs
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          EXE=""
+          [[ "${{ matrix.target }}" == *windows* ]] && EXE=".exe"
+          bash scripts/ffmpeg/verify-capabilities.sh \
+            "src-tauri/binaries/ffmpeg-${{ matrix.target }}$EXE" \
+            "src-tauri/binaries/ffprobe-${{ matrix.target }}$EXE"
+
       - name: Require update signing key
         shell: bash
         env:
