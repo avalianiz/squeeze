@@ -130,7 +130,9 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
+            # Built on 22.04 for an older glibc, tested on 24.04: its ffmpeg
+            # (6.1) has options the clip generators need that 22.04's 4.4 lacks.
+            os: ubuntu-24.04
             package: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -139,8 +141,11 @@ jobs:
             os: macos-15
             package: tar.gz
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            # Homebrew has no ffmpeg bottle for Intel runners, so this runs
+            # the Intel tests and sidecars under Rosetta on Apple Silicon.
+            os: macos-15
             package: tar.gz
+            rust_target: x86_64-apple-darwin
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -184,6 +189,10 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ffmpeg
 
+      - name: Install Rosetta
+        if: matrix.rust_target == 'x86_64-apple-darwin'
+        run: softwareupdate --install-rosetta --agree-to-license
+
       - name: Windows deps
         if: runner.os == 'Windows'
         run: |
@@ -204,6 +213,8 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - run: npm ci
 
@@ -212,7 +223,11 @@ jobs:
         run: npm run build
 
       - name: Media pipeline tests
-        run: cargo test --locked --test media_pipeline --manifest-path src-tauri/Cargo.toml -- --nocapture
+        run: |
+          TARGET_ARGS=()
+          [[ -n "${{ matrix.rust_target }}" ]] && TARGET_ARGS=(--target "${{ matrix.rust_target }}")
+          cargo test --locked --test media_pipeline --manifest-path src-tauri/Cargo.toml \
+            ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -- --nocapture
 
   publish:
     needs: test
