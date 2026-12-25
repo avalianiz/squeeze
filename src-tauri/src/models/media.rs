@@ -18,4 +18,8 @@ pub struct Media {
     /// otherwise the file's average minus its audio.
     #[serde(default)]
     pub video_bitrate_bps: Option<u64>,
+    /// Bitrate of each audio track in stream order, None where ffprobe has
+    /// no figure (common in mkv and webm).
+    #[serde(default)]
+    pub audio_bitrates_bps: Vec<Option<u64>>,
 }

@@ -604,15 +604,49 @@ fn duration_matches(requested: f64, actual: f64) -> bool {
     (actual - requested).abs() <= 0.35
 }
 
-fn source_video_bitrate_bps(size_bytes: u64, duration_seconds: f64, keep_audio: bool) -> u64 {
+/// `audio_bps` is the source audio to take off the file's average, or 0 when
+/// the output drops the audio.
+fn source_video_bitrate_bps(size_bytes: u64, duration_seconds: f64, audio_bps: u64) -> u64 {
     let duration = duration_seconds.max(0.1);
     let total = (size_bytes as f64) * 8.0 / duration;
-    let video = if keep_audio {
-        total - 160_000.0
-    } else {
-        total
-    };
+    let video = total - audio_bps as f64;
     video.clamp(200_000.0, 80_000_000.0).round() as u64
+}
+
+/// Exact cuts re-encode audio to AAC at about the source's rate, so a short
+/// cut doesn't come out bigger than that part of the source. Copying would
+/// keep opus, vorbis or pcm in an mp4, which phones often can't play.
+const EXACT_AUDIO_MAX_BPS: u64 = 160_000;
+const EXACT_AUDIO_MIN_BPS: u64 = 64_000;
+/// For tracks ffprobe has no bitrate for; same guess as the size estimate.
+const EXACT_AUDIO_UNKNOWN_BPS: u64 = 128_000;
+
+fn exact_audio_bitrates(media: &Media) -> Vec<u64> {
+    (0..media.audio_track_count)
+        .map(|track| {
+            media
+                .audio_bitrates_bps
+                .get(track)
+                .copied()
+                .flatten()
+                .map(|bps| bps.clamp(EXACT_AUDIO_MIN_BPS, EXACT_AUDIO_MAX_BPS))
+                .unwrap_or(EXACT_AUDIO_UNKNOWN_BPS)
+        })
+        .collect()
+}
+
+/// What the source spends on audio, for taking it off the file's average.
+fn source_audio_bps(media: &Media) -> u64 {
+    (0..media.audio_track_count)
+        .map(|track| {
+            media
+                .audio_bitrates_bps
+                .get(track)
+                .copied()
+                .flatten()
+                .unwrap_or(EXACT_AUDIO_UNKNOWN_BPS)
+        })
+        .sum()
 }
 
 async fn copy_edit_to<F>(
@@ -685,8 +719,18 @@ where
     F: Fn(f64, f64, f64) + Send + Sync,
 {
     let keep_audio = !mute && media.audio_track_count > 0;
-    let video_bps = source_video_bitrate_bps(media.size_bytes, media.duration_seconds, keep_audio);
-    let args = exact_edit_args(input, output, video_bps, trim, mute, media.frame_rate);
+    let audio_off = if keep_audio { source_audio_bps(media) } else { 0 };
+    let video_bps = source_video_bitrate_bps(media.size_bytes, media.duration_seconds, audio_off);
+    let audio_rates = exact_audio_bitrates(media);
+    let args = exact_edit_args(
+        input,
+        output,
+        video_bps,
+        trim,
+        mute,
+        media.frame_rate,
+        &audio_rates,
+    );
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }
 
@@ -697,6 +741,7 @@ fn exact_edit_args(
     trim: Option<&TrimRange>,
     mute: bool,
     source_fps: Option<f64>,
+    audio_bps: &[u64],
 ) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
     if let Some(range) = trim {
@@ -741,12 +786,11 @@ fn exact_edit_args(
     }
 
     if !mute {
-        args.extend([
-            "-c:a".to_string(),
-            "aac".to_string(),
-            "-b:a".to_string(),
-            "160000".to_string(),
-        ]);
+        args.extend(["-c:a".to_string(), "aac".to_string()]);
+        for (track, rate) in audio_bps.iter().enumerate() {
+            args.push(format!("-b:a:{track}"));
+            args.push(rate.to_string());
+        }
     }
 
     args.extend([
@@ -1115,6 +1159,7 @@ mod tests {
             audio_codec: Some("aac".to_string()),
             audio_track_count: 1,
             video_bitrate_bps: Some(8_000_000),
+            audio_bitrates_bps: vec![Some(128_000)],
         }
     }
 
@@ -1164,6 +1209,7 @@ mod tests {
             None,
             true,
             Some(120.0),
+            &[],
         );
         assert_eq!(arg_after(&args, "-vf"), Some("fps='min(source_fps,60)'"));
     }
@@ -1262,6 +1308,7 @@ mod tests {
             Some(&trim(2.0, 4.0)),
             false,
             Some(30.0),
+            &[128_000],
         );
         assert!(pos(&args, "-ss") < pos(&args, "-i"));
         assert_eq!(arg_after(&args, "-pix_fmt"), Some("yuv420p"));
@@ -1279,9 +1326,50 @@ mod tests {
     #[test]
     fn source_bitrate_stays_near_the_file() {
         // 4 seconds, 4_000_000 bytes → 8 Mbps. Mute keeps that for video.
-        let muted = source_video_bitrate_bps(4_000_000, 4.0, false);
+        let muted = source_video_bitrate_bps(4_000_000, 4.0, 0);
         assert!((muted as i64 - 8_000_000).abs() < 2);
-        let with_audio = source_video_bitrate_bps(4_000_000, 4.0, true);
-        assert!((with_audio as i64 - 7_840_000).abs() < 2);
+        let with_audio = source_video_bitrate_bps(4_000_000, 4.0, 96_000);
+        assert!((with_audio as i64 - 7_904_000).abs() < 2);
+    }
+
+    #[test]
+    fn exact_audio_follows_the_source_rate() {
+        let mut m = media(Some(30.0), Some("yuv420p"));
+        m.audio_bitrates_bps = vec![Some(96_000)];
+        assert_eq!(exact_audio_bitrates(&m), [96_000]);
+        // Capped, floored, and a guess where ffprobe had nothing.
+        m.audio_track_count = 4;
+        m.audio_bitrates_bps = vec![Some(320_000), Some(24_000), None];
+        assert_eq!(exact_audio_bitrates(&m), [160_000, 64_000, 128_000, 128_000]);
+        m.audio_track_count = 0;
+        m.audio_bitrates_bps.clear();
+        assert!(exact_audio_bitrates(&m).is_empty());
+    }
+
+    #[test]
+    fn exact_args_audio_rate_per_track() {
+        let args = exact_edit_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            3_000_000,
+            Some(&trim(2.0, 4.0)),
+            false,
+            Some(30.0),
+            &[96_000, 160_000],
+        );
+        assert_eq!(arg_after(&args, "-c:a"), Some("aac"));
+        assert_eq!(arg_after(&args, "-b:a:0"), Some("96000"));
+        assert_eq!(arg_after(&args, "-b:a:1"), Some("160000"));
+        assert!(!args.iter().any(|a| a == "-b:a"));
+    }
+
+    #[test]
+    fn source_audio_is_what_the_file_spends() {
+        let mut m = media(Some(30.0), Some("yuv420p"));
+        m.audio_bitrates_bps = vec![Some(320_000)];
+        // Not capped: this is what comes off the file's average.
+        assert_eq!(source_audio_bps(&m), 320_000);
+        m.audio_bitrates_bps = vec![None];
+        assert_eq!(source_audio_bps(&m), 128_000);
     }
 }

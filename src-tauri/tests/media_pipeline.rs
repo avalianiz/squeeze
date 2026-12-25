@@ -502,3 +502,30 @@ async fn keeps_backup_when_the_final_file_is_broken() {
     assert!(err.is_err());
     assert!(backup.exists(), "backup must survive when the final file is invalid");
 }
+
+#[tokio::test]
+async fn exact_cut_keeps_the_source_audio_rate() {
+    let Some(env) = setup("exact_cut_keeps_the_source_audio_rate") else { return };
+    // One keyframe every 10 s and a start after 0, so the trim re-encodes.
+    let src = env.make(Clip {
+        seconds: 10.0,
+        video_opts: &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "300", "-b:v", "2M", "-b:a", "96k"],
+        ..Clip::default()
+    });
+    let source_audio = probe(&src).await.audio_bitrates_bps[0].expect("source audio bitrate");
+    assert!(source_audio < 110_000, "source audio {source_audio}");
+
+    let range = TrimRange {
+        start_seconds: 4.0,
+        end_seconds: 7.0,
+    };
+    let trimmed = run(&src, &settings(10), JobKind::Trim, OutputMode::CopyBeside, Some(range)).await;
+    assert_eq!(trimmed.note.as_deref(), Some("Exact cut (re-encoded)"));
+    let out = probe(&trimmed.output_path).await;
+    assert_duration(&out, 3.0);
+    assert_eq!(out.audio_codec.as_deref(), Some("aac"));
+    let audio = out.audio_bitrates_bps[0].expect("output audio bitrate");
+    eprintln!("exact cut audio: source {source_audio} bps, output {audio} bps");
+    // A fixed 160k comes out near 140k on this tone; 96k stays near 96k.
+    assert!(audio < 115_000, "audio {audio} bps, source {source_audio}");
+}

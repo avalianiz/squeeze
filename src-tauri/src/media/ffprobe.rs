@@ -111,7 +111,21 @@ fn media_from_probe(path: &Path, probe: FfprobeJson) -> Result<Media, AppError> 
             .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
             .count(),
         video_bitrate_bps,
+        audio_bitrates_bps: probe
+            .streams
+            .iter()
+            .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
+            .map(stream_bitrate)
+            .collect(),
     })
+}
+
+fn stream_bitrate(stream: &FfprobeStream) -> Option<u64> {
+    stream
+        .bit_rate
+        .as_deref()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|bps| *bps > 0)
 }
 
 /// Audio tracks without a reported bitrate are assumed to be about this.
@@ -234,5 +248,23 @@ mod tests {
         let ntsc = parse_frame_rate("30000/1001").expect("ntsc fps");
         assert!((ntsc - 29.97).abs() < 0.01);
         assert_eq!(parse_frame_rate("0/0"), None);
+    }
+
+    #[test]
+    fn audio_bitrates_per_track() {
+        let probe = FfprobeJson {
+            streams: vec![
+                stream("video", Some("5000000")),
+                stream("audio", Some("96000")),
+                stream("audio", None),
+            ],
+            format: Some(FfprobeFormat {
+                duration: Some("10.0".to_string()),
+                size: Some("10000000".to_string()),
+            }),
+        };
+        let media = media_from_probe(Path::new("missing-file.mp4"), probe).expect("media");
+        assert_eq!(media.audio_track_count, 2);
+        assert_eq!(media.audio_bitrates_bps, [Some(96_000), None]);
     }
 }
