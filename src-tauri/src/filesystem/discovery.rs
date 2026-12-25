@@ -2,8 +2,11 @@ use std::path::{Path, PathBuf};
 
 use crate::error::AppError;
 
+/// Only what the bundled ffmpeg can open: 3gp and 3g2 go through its mov
+/// demuxer. MPEG-TS (.ts, .mts, .m2ts), MPEG-PS (.mpg, .vob), Ogg (.ogv) and
+/// MXF need demuxers the sidecar is built without.
 pub const VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "mov", "webm", "avi", "m4v", "wmv", "flv",
+    "mp4", "mkv", "mov", "webm", "avi", "m4v", "wmv", "flv", "3gp", "3g2",
 ];
 
 pub fn path_key(path: &str) -> String {
@@ -125,6 +128,16 @@ mod tests {
         assert!(is_source_video(Path::new("my-trimmed-clips.mp4")));
         assert!(is_source_video(Path::new("squeezed-raw-take.mp4")));
         assert!(is_source_video(Path::new("clip-trimmed-final.mp4")));
+    }
+
+    #[test]
+    fn accepts_phone_3gp_but_not_streams_the_build_cant_open() {
+        assert!(has_video_extension(Path::new("VID_0001.3gp")));
+        assert!(has_video_extension(Path::new("clip.3G2")));
+        assert!(has_video_extension(Path::new("IMG_0001.MOV")));
+        for ext in ["ts", "mts", "m2ts", "mpg", "vob", "ogv", "mxf"] {
+            assert!(!has_video_extension(Path::new(&format!("clip.{ext}"))), "{ext}");
+        }
     }
 
     #[test]

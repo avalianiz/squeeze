@@ -299,9 +299,10 @@ where
     // span at the source bitrate (no target-size squeeze). A cut that starts
     // after 0 is re-encoded immediately, because a keyframe seek can return
     // the right length from the wrong part of the file.
-    // A copy also keeps the source's frame rate and pixel format, so it is only
-    // safe when those already play everywhere.
+    // A copy also keeps the source's frame rate, pixel format and codecs, so it
+    // is only safe when those already play everywhere.
     let copy_is_safe = source_plays_everywhere(&media)
+        && video_copies_into_mp4(&media)
         && active_trim
             .as_ref()
             .map(|range| range.start_seconds <= 0.05)
@@ -313,6 +314,7 @@ where
         match copy_edit_to(
             path,
             &temp,
+            &media,
             active_trim.as_ref(),
             mute,
             duration,
@@ -626,6 +628,15 @@ fn fps_filter(max_fps: Option<u32>, source_fps: Option<f64>) -> Option<String> {
     }
 }
 
+/// Where to seek for a cut, or None when it starts at the beginning. AVI and
+/// FLV files can't seek to 0 ("could not seek to position 0.000") and the
+/// output then starts and ends in the wrong place, so a cut from 0 just reads
+/// from the start.
+fn seek_start(trim: Option<&TrimRange>) -> Option<f64> {
+    trim.map(|range| range.start_seconds)
+        .filter(|start| *start > 0.0005)
+}
+
 fn duration_matches(requested: f64, actual: f64) -> bool {
     (actual - requested).abs() <= 0.35
 }
@@ -688,6 +699,7 @@ fn source_audio_bps(media: &Media) -> u64 {
 async fn copy_edit_to<F>(
     input: &Path,
     output: &Path,
+    media: &Media,
     trim: Option<&TrimRange>,
     mute: bool,
     duration_seconds: f64,
@@ -697,16 +709,57 @@ async fn copy_edit_to<F>(
 where
     F: Fn(f64, f64, f64) + Send + Sync,
 {
-    let args = copy_edit_args(input, output, trim, mute);
+    let args = copy_edit_args(input, output, media, trim, mute);
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }
 
-fn copy_edit_args(input: &Path, output: &Path, trim: Option<&TrimRange>, mute: bool) -> Vec<String> {
+/// Video codecs a trim may copy into the mp4 as they are. Anything else (VP8,
+/// VP9, AV1, MPEG-4 Part 2, MJPEG, WMV, FLV1, ...) either doesn't fit in an mp4
+/// or won't play on phones and Apple devices, so it is re-encoded.
+const COPY_VIDEO_CODECS: &[&str] = &["h264", "hevc"];
+
+/// Audio codecs a trim may copy. PCM, ALAC, FLAC, Opus, Vorbis and AC-3 do go
+/// into an mp4, but many players then show the video with no sound (PCM comes
+/// out as "ipcm"), so those are re-encoded to AAC even when the video is copied.
+const COPY_AUDIO_CODECS: &[&str] = &["aac", "mp3"];
+
+/// What a re-encoded audio track gets inside an otherwise copied trim.
+const COPY_REENCODE_AUDIO_BPS: u32 = 160_000;
+
+/// AVI keeps no presentation timestamps, so H.264 with B-frames copied out of
+/// it lands in the mp4 with broken timing. Only containers that carry them are
+/// copied from.
+fn video_copies_into_mp4(media: &Media) -> bool {
+    let codec_ok = media
+        .video_codec
+        .as_deref()
+        .is_some_and(|codec| COPY_VIDEO_CODECS.contains(&codec));
+    let container_ok = media.container.as_deref().is_some_and(|name| {
+        name.split(',')
+            .any(|n| matches!(n, "mov" | "mp4" | "matroska" | "flv"))
+    });
+    codec_ok && container_ok
+}
+
+fn audio_copies_into_mp4(media: &Media) -> bool {
+    media
+        .audio_codecs
+        .iter()
+        .all(|codec| COPY_AUDIO_CODECS.contains(&codec.as_str()))
+}
+
+fn copy_edit_args(
+    input: &Path,
+    output: &Path,
+    media: &Media,
+    trim: Option<&TrimRange>,
+    mute: bool,
+) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
 
-    if let Some(range) = trim {
+    if let Some(start) = seek_start(trim) {
         args.push("-ss".to_string());
-        args.push(format!("{:.3}", range.start_seconds));
+        args.push(format!("{start:.3}"));
     }
 
     args.extend([
@@ -726,9 +779,21 @@ fn copy_edit_args(input: &Path, output: &Path, trim: Option<&TrimRange>, mute: b
         args.extend(["-map".to_string(), "0:a?".to_string()]);
     }
 
+    args.extend(["-c".to_string(), "copy".to_string()]);
+    if media.video_codec.as_deref() == Some("hevc") {
+        // Apple only plays HEVC in an mp4 tagged hvc1; mkv sources and
+        // ffmpeg's default give hev1.
+        args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
+    }
+    if !mute && !audio_copies_into_mp4(media) {
+        args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            COPY_REENCODE_AUDIO_BPS.to_string(),
+        ]);
+    }
     args.extend([
-        "-c".to_string(),
-        "copy".to_string(),
         "-avoid_negative_ts".to_string(),
         "make_zero".to_string(),
         "-movflags".to_string(),
@@ -780,10 +845,10 @@ fn exact_edit_args(
     audio_bps: &[u64],
 ) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
-    if let Some(range) = trim {
+    if let Some(start) = seek_start(trim) {
         // Input seek plus a decode is frame-accurate, unlike a stream copy.
         args.push("-ss".to_string());
-        args.push(format!("{:.3}", range.start_seconds));
+        args.push(format!("{start:.3}"));
     }
     args.extend([
         "-i".to_string(),
@@ -884,9 +949,9 @@ fn encode_args(
 
     // Seeking on the input skips straight to the cut instead of decoding from
     // the start. While transcoding it is still frame accurate.
-    if let Some(range) = trim {
+    if let Some(start) = seek_start(trim) {
         args.push("-ss".to_string());
-        args.push(format!("{:.3}", range.start_seconds));
+        args.push(format!("{start:.3}"));
     }
 
     args.extend(["-i".to_string(), input.display().to_string()]);
@@ -1022,14 +1087,20 @@ where
     let stderr_task = tauri::async_runtime::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         let mut tail = String::new();
+        // The tail gets cleared as it grows, and the line that says why can
+        // come long before the end, so it is kept on its own.
+        let mut undecodable = None;
         while let Ok(Some(line)) = lines.next_line().await {
+            if undecodable.is_none() {
+                undecodable = undecodable_stream(&line);
+            }
             if tail.len() > 2000 {
                 tail.clear();
             }
             tail.push_str(&line);
             tail.push('\n');
         }
-        tail
+        (tail, undecodable)
     });
 
     let mut lines = BufReader::new(stdout).lines();
@@ -1055,7 +1126,7 @@ where
         .await
         .map_err(|e| AppError::EncodingFailed(e.to_string()))?;
 
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    let (stderr_tail, undecodable) = stderr_task.await.unwrap_or_default();
 
     if cancel.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(output);
@@ -1064,6 +1135,9 @@ where
 
     if !status.success() {
         let _ = std::fs::remove_file(output);
+        if let Some(reason) = undecodable {
+            return Err(AppError::EncodingFailed(reason));
+        }
         let msg = stderr_tail.trim();
         return Err(AppError::EncodingFailed(if msg.is_empty() {
             format!("exited with {status}")
@@ -1079,6 +1153,36 @@ where
     }
 
     Ok(())
+}
+
+/// A plain reason when an ffmpeg log line says a stream can't be decoded by
+/// the bundled build, instead of the cryptic tail of the log. Two shapes:
+/// no decoder at all (e.g. pcm_s24be, adpcm_ima_wav, amr_nb audio), or a
+/// decoder that needs hardware Squeeze doesn't use (the native av1 decoder).
+fn undecodable_stream(line: &str) -> Option<String> {
+    let kind = if line.contains("[aist#") {
+        "audio"
+    } else if line.contains("[vist#") {
+        "video"
+    } else {
+        return None;
+    };
+    let codec = if let Some((_, codec)) = line.split_once("no decoder found for: ") {
+        codec.trim().to_string()
+    } else if line.contains("Error submitting packet to decoder: Function not implemented") {
+        let (_, rest) = line.split_once("[dec:")?;
+        rest.split([' ', ']']).next()?.to_string()
+    } else {
+        return None;
+    };
+    let hint = if kind == "audio" {
+        " Turn on Mute audio to keep just the video."
+    } else {
+        ""
+    };
+    Some(format!(
+        "Squeeze can't decode this file's {kind} ({codec}).{hint}"
+    ))
 }
 
 // ffmpeg out_time_ms is often microseconds despite the name.
@@ -1206,6 +1310,8 @@ mod tests {
             audio_track_count: 1,
             video_bitrate_bps: Some(8_000_000),
             audio_bitrates_bps: vec![Some(128_000)],
+            audio_codecs: vec!["aac".to_string()],
+            container: Some("mov,mp4,m4a,3gp,3g2,mj2".to_string()),
         }
     }
 
@@ -1358,13 +1464,53 @@ mod tests {
         let args = copy_edit_args(
             Path::new("in.mp4"),
             Path::new("out.mp4"),
+            &media(Some(30.0), Some("yuv420p")),
             Some(&trim(0.0, 3.0)),
             true,
         );
-        assert!(pos(&args, "-ss") < pos(&args, "-i"));
+        // A cut from 0 doesn't seek at all.
+        assert!(!args.iter().any(|a| a == "-ss"));
         assert!(pos(&args, "-t") > pos(&args, "-i"));
         assert_eq!(arg_after(&args, "-c"), Some("copy"));
         assert!(args.iter().any(|a| a == "-an"));
+
+        let args = copy_edit_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &media(Some(30.0), Some("yuv420p")),
+            Some(&trim(1.5, 3.0)),
+            true,
+        );
+        assert_eq!(arg_after(&args, "-ss"), Some("1.500"));
+        assert!(pos(&args, "-ss") < pos(&args, "-i"));
+    }
+
+    #[test]
+    fn cuts_from_zero_skip_the_seek() {
+        let settings = CompressionSettings::default_target();
+        let from_zero = trim(0.0, 2.0);
+        let encode = encode_args(
+            Path::new("in.avi"),
+            Path::new("out.mp4"),
+            &settings,
+            &plan(2_000_000, 128_000),
+            Some(&from_zero),
+            1,
+            Some(30.0),
+        );
+        assert!(!encode.iter().any(|a| a == "-ss"));
+        assert_eq!(arg_after(&encode, "-t"), Some("2.000"));
+        let exact = exact_edit_args(
+            Path::new("in.avi"),
+            Path::new("out.mp4"),
+            3_000_000,
+            Some(&from_zero),
+            false,
+            Some(30.0),
+            &[128_000],
+        );
+        assert!(!exact.iter().any(|a| a == "-ss"));
+        assert_eq!(arg_after(&exact, "-t"), Some("2.000"));
     }
 
     #[test]
@@ -1514,5 +1660,75 @@ mod tests {
         assert!(matches!(taken, Err(AppError::OutputAlreadyExists(_))), "{taken:?}");
         assert!(copy_beside_ok);
         assert!(matches!(leftover, Err(AppError::LeftoverBackup(_))), "{leftover:?}");
+    }
+
+    #[test]
+    fn names_streams_the_build_cannot_decode() {
+        let audio = "[aist#0:1/pcm_s24be @ 000001b742a33000] Decoding requested, but no decoder found for: pcm_s24be";
+        assert_eq!(
+            undecodable_stream(audio).as_deref(),
+            Some("Squeeze can't decode this file's audio (pcm_s24be). Turn on Mute audio to keep just the video.")
+        );
+        let av1 = "[vist#0:0/av1 @ 00000228c7a471c0] [dec:av1 @ 00000228c628ad40] Error submitting packet to decoder: Function not implemented";
+        assert_eq!(
+            undecodable_stream(av1).as_deref(),
+            Some("Squeeze can't decode this file's video (av1).")
+        );
+        assert_eq!(undecodable_stream("[out#0/mp4 @ 0] Conversion failed!"), None);
+        assert_eq!(
+            undecodable_stream("[vist#0:0/h264 @ 0] [dec:h264 @ 0] Error submitting packet to decoder: Invalid data found when processing input"),
+            None
+        );
+    }
+
+    #[test]
+    fn trims_copy_only_codecs_that_play_in_mp4() {
+        let h264_mp4 = media(Some(30.0), Some("yuv420p"));
+        assert!(video_copies_into_mp4(&h264_mp4));
+        for codec in ["vp8", "vp9", "av1", "mpeg4", "mjpeg", "wmv2", "flv1", "prores"] {
+            let mut m = h264_mp4.clone();
+            m.video_codec = Some(codec.to_string());
+            assert!(!video_copies_into_mp4(&m), "{codec}");
+        }
+        let mut mkv_hevc = h264_mp4.clone();
+        mkv_hevc.video_codec = Some("hevc".to_string());
+        mkv_hevc.container = Some("matroska,webm".to_string());
+        assert!(video_copies_into_mp4(&mkv_hevc));
+        let mut avi = h264_mp4.clone();
+        avi.container = Some("avi".to_string());
+        assert!(!video_copies_into_mp4(&avi));
+        let mut unknown = h264_mp4.clone();
+        unknown.container = None;
+        assert!(!video_copies_into_mp4(&unknown));
+    }
+
+    #[test]
+    fn copy_args_reencode_audio_mp4_players_skip() {
+        let mut m = media(Some(30.0), Some("yuv420p"));
+        let cut = trim(0.0, 2.0);
+        let args = copy_edit_args(Path::new("in.mov"), Path::new("out.mp4"), &m, Some(&cut), false);
+        assert!(!args.iter().any(|a| a == "-c:a"));
+
+        for codec in ["pcm_s16le", "alac", "flac", "opus", "vorbis", "ac3"] {
+            m.audio_codecs = vec!["aac".to_string(), codec.to_string()];
+            let args =
+                copy_edit_args(Path::new("in.mov"), Path::new("out.mp4"), &m, Some(&cut), false);
+            assert_eq!(arg_after(&args, "-c"), Some("copy"), "{codec}");
+            assert_eq!(arg_after(&args, "-c:a"), Some("aac"), "{codec}");
+            assert!(pos(&args, "-c:a") > pos(&args, "-c"));
+        }
+        // Muted: nothing to re-encode.
+        let args = copy_edit_args(Path::new("in.mov"), Path::new("out.mp4"), &m, Some(&cut), true);
+        assert!(!args.iter().any(|a| a == "-c:a"));
+    }
+
+    #[test]
+    fn copied_hevc_is_tagged_hvc1() {
+        let mut m = media(Some(30.0), Some("yuv420p"));
+        let args = copy_edit_args(Path::new("in.mp4"), Path::new("out.mp4"), &m, None, true);
+        assert!(!args.iter().any(|a| a == "-tag:v"));
+        m.video_codec = Some("hevc".to_string());
+        let args = copy_edit_args(Path::new("in.mkv"), Path::new("out.mp4"), &m, None, true);
+        assert_eq!(arg_after(&args, "-tag:v"), Some("hvc1"));
     }
 }

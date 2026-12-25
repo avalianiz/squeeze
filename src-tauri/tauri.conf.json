@@ -99,6 +99,13 @@
         "description": "M4V video",
         "mimeType": "video/x-m4v",
         "role": "Viewer"
+      },
+      {
+        "ext": ["3gp"],
+        "name": "Squeeze.3gp",
+        "description": "3GPP video",
+        "mimeType": "video/3gpp",
+        "role": "Viewer"
       }
     ],
     "windows": {

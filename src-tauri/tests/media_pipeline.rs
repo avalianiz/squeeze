@@ -770,3 +770,320 @@ fn frame_count(path: &Path) -> u64 {
         .parse()
         .expect("frame count")
 }
+
+
+// Other containers and codecs. The bundled build re-encodes everything it
+// can decode into H.264/AAC mp4; trims stream copy only what plays from an mp4.
+
+impl Env {
+    /// A 4 s 640x360 clip with the given video and audio options, written
+    /// to `name` (the extension picks the container).
+    fn make_format(&self, name: &str, video_opts: &[&str], audio_opts: Option<&[&str]>) -> PathBuf {
+        let path = self.dir.join(name);
+        let mut args: Vec<String> = ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=4"]
+            .map(String::from)
+            .to_vec();
+        if audio_opts.is_some() {
+            args.extend(
+                ["-f", "lavfi", "-i", "sine=f=440:d=4:sample_rate=48000"].map(String::from),
+            );
+        }
+        args.extend(video_opts.iter().map(|s| s.to_string()));
+        if let Some(audio) = audio_opts {
+            args.extend(audio.iter().map(|s| s.to_string()));
+            args.push("-shortest".into());
+        }
+        args.push(path.display().to_string());
+        assert!(self.system(&args), "couldn't generate {name}");
+        path
+    }
+
+    fn has_encoders(&self, test: &str, names: &[&str]) -> bool {
+        for name in names {
+            if !self.has_encoder(name) {
+                eprintln!("skipping {test}: system ffmpeg has no {name} encoder");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The codec tag of the first video stream (e.g. hvc1), from the
+    /// ffprobe next to the system ffmpeg; None if there isn't one.
+    fn video_tag(&self, path: &Path) -> Option<String> {
+        let name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+        let out = Command::new(self.system_ffmpeg.with_file_name(name))
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .args(["stream=codec_tag_string", "-of", "default=nw=1:nk=1"])
+            .arg(path)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+fn from_zero(seconds: f64) -> TrimRange {
+    TrimRange {
+        start_seconds: 0.0,
+        end_seconds: seconds,
+    }
+}
+
+async fn job_error(path: &Path, settings: &CompressionSettings, kind: JobKind) -> String {
+    match ffmpeg::run_job(
+        path,
+        settings,
+        OutputMode::CopyBeside,
+        None,
+        None,
+        kind,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+    )
+    .await
+    {
+        Ok(result) => panic!("expected an error, got {}", result.output_path),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn muted(target_mb: u64) -> CompressionSettings {
+    let mut s = settings(target_mb);
+    s.mute_audio = true;
+    s.audio_bitrate_kbps = 0;
+    s
+}
+
+#[tokio::test]
+async fn iphone_hevc_mov_squeezes_and_trims() {
+    let test = "iphone_hevc_mov_squeezes_and_trims";
+    let Some(env) = setup(test) else { return };
+    if !env.has_encoders(test, &["libx265"]) {
+        return;
+    }
+    let src = env.make_format(
+        "IMG_0001.MOV",
+        &["-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-b:v", "3M", "-x265-params", "log-level=error"],
+        Some(&["-c:a", "aac"]),
+    );
+    let source_bytes = std::fs::metadata(&src).expect("source").len();
+
+    let mut s = CompressionSettings::with_target_bytes(source_bytes / 2);
+    s.keep_over_target = true;
+    let (result, out) = squeeze(&src, &s).await;
+    assert!(!result.skipped);
+    assert!(result.output_path.ends_with(".mp4"), "{}", result.output_path);
+    assert_eq!(out.video_codec.as_deref(), Some("h264"));
+    assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+    assert_eq!(out.audio_codec.as_deref(), Some("aac"));
+    assert_duration(&out, 4.0);
+
+    // From the start: a stream copy, still HEVC and still tagged for Apple.
+    let trimmed = run(&src, &settings(50), JobKind::Trim, OutputMode::CopyBeside, Some(from_zero(2.0))).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(trimmed.note, None, "should be a copy");
+    assert_eq!(t.video_codec.as_deref(), Some("hevc"));
+    assert_eq!(t.audio_codec.as_deref(), Some("aac"));
+    if let Some(tag) = env.video_tag(Path::new(&trimmed.output_path)) {
+        assert_eq!(tag, "hvc1");
+    }
+    assert!((t.duration_seconds - 2.0).abs() <= 0.35, "duration {}", t.duration_seconds);
+}
+
+#[tokio::test]
+async fn mov_with_pcm_audio_trims_to_aac() {
+    let Some(env) = setup("mov_with_pcm_audio_trims_to_aac") else { return };
+    let src = env.make_format(
+        "camera.mov",
+        &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "3M"],
+        Some(&["-c:a", "pcm_s16le"]),
+    );
+    // A copied trim keeps the H.264 but can't keep PCM: it would land in the
+    // mp4 as ipcm, which most players skip.
+    let trimmed = run(&src, &settings(50), JobKind::Trim, OutputMode::CopyBeside, Some(from_zero(2.0))).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(trimmed.note, None, "video should still be copied");
+    assert_eq!(t.video_codec.as_deref(), Some("h264"));
+    assert_eq!(t.audio_codec.as_deref(), Some("aac"));
+    assert!((t.duration_seconds - 2.0).abs() <= 0.35, "duration {}", t.duration_seconds);
+
+    // An exact cut from the middle, and a squeeze, both come out as AAC.
+    let middle = TrimRange {
+        start_seconds: 1.0,
+        end_seconds: 3.0,
+    };
+    let cut = run(&src, &settings(50), JobKind::Trim, OutputMode::CopyBeside, Some(middle)).await;
+    let c = probe(&cut.output_path).await;
+    assert_eq!(c.audio_codec.as_deref(), Some("aac"));
+    assert_duration(&c, 2.0);
+
+    let s = CompressionSettings::with_target_bytes(std::fs::metadata(&src).expect("src").len() / 2);
+    let (result, out) = squeeze(&src, &s).await;
+    assert!(!result.skipped);
+    assert_eq!(out.audio_codec.as_deref(), Some("aac"));
+    assert_duration(&out, 4.0);
+}
+
+#[tokio::test]
+async fn mkv_trims_copy_video_and_reencode_audio() {
+    let test = "mkv_trims_copy_video_and_reencode_audio";
+    let Some(env) = setup(test) else { return };
+    if !env.has_encoders(test, &["libopus", "libx265", "ac3"]) {
+        return;
+    }
+    let opus = env.make_format(
+        "h264-opus.mkv",
+        &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "3M"],
+        Some(&["-c:a", "libopus"]),
+    );
+    let trimmed = run(&opus, &settings(50), JobKind::Trim, OutputMode::CopyBeside, Some(from_zero(2.0))).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(trimmed.note, None);
+    assert_eq!(t.video_codec.as_deref(), Some("h264"));
+    assert_eq!(t.audio_codec.as_deref(), Some("aac"));
+
+    // mkv has no codec tags, so a plain copy would give hev1.
+    let hevc = env.make_format(
+        "hevc-ac3.mkv",
+        &["-c:v", "libx265", "-pix_fmt", "yuv420p", "-b:v", "3M", "-x265-params", "log-level=error"],
+        Some(&["-c:a", "ac3"]),
+    );
+    let trimmed = run(&hevc, &muted(50), JobKind::Trim, OutputMode::CopyBeside, Some(from_zero(2.0))).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(trimmed.note, None);
+    assert_eq!(t.video_codec.as_deref(), Some("hevc"));
+    assert_eq!(t.audio_track_count, 0);
+    if let Some(tag) = env.video_tag(Path::new(&trimmed.output_path)) {
+        assert_eq!(tag, "hvc1");
+    }
+
+    let (result, out) = squeeze(&hevc, &CompressionSettings::with_target_bytes(std::fs::metadata(&hevc).expect("src").len() / 2)).await;
+    assert!(!result.skipped);
+    assert_eq!(out.video_codec.as_deref(), Some("h264"));
+    assert_eq!(out.audio_codec.as_deref(), Some("aac"));
+    assert_duration(&out, 4.0);
+}
+
+#[tokio::test]
+async fn webm_vp9_trims_to_h264() {
+    let test = "webm_vp9_trims_to_h264";
+    let Some(env) = setup(test) else { return };
+    if !env.has_encoders(test, &["libvpx-vp9", "libopus"]) {
+        return;
+    }
+    let src = env.make_format(
+        "screen.webm",
+        &["-c:v", "libvpx-vp9", "-b:v", "3M", "-deadline", "realtime", "-cpu-used", "8"],
+        Some(&["-c:a", "libopus"]),
+    );
+    // VP9 in an mp4 doesn't play on Apple devices, so even a cut from 0 is
+    // re-encoded.
+    let trimmed = run(&src, &settings(50), JobKind::Trim, OutputMode::CopyBeside, Some(from_zero(2.0))).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(trimmed.note.as_deref(), Some("Exact cut (re-encoded)"));
+    assert_eq!(t.video_codec.as_deref(), Some("h264"));
+    assert_eq!(t.audio_codec.as_deref(), Some("aac"));
+    assert_duration(&t, 2.0);
+
+    let muted_only = run(&src, &muted(50), JobKind::Trim, OutputMode::CopyBeside, None).await;
+    let m = probe(&muted_only.output_path).await;
+    assert_eq!(m.video_codec.as_deref(), Some("h264"));
+    assert_eq!(m.audio_track_count, 0);
+    assert_duration(&m, 4.0);
+
+    let (result, out) = squeeze(&src, &muted(50)).await;
+    assert!(!result.skipped);
+    assert_eq!(out.video_codec.as_deref(), Some("h264"));
+    assert_eq!(out.audio_track_count, 0);
+}
+
+#[tokio::test]
+async fn avi_cuts_from_the_start() {
+    let test = "avi_cuts_from_the_start";
+    let Some(env) = setup(test) else { return };
+    if !env.has_encoders(test, &["libmp3lame"]) {
+        return;
+    }
+    // Seeking an AVI to 0 fails, and H.264 copied out of AVI has no pts.
+    let h264 = env.make_format(
+        "h264.avi",
+        &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "3M"],
+        Some(&["-c:a", "libmp3lame"]),
+    );
+    let trimmed = run(&h264, &settings(50), JobKind::Trim, OutputMode::CopyBeside, Some(from_zero(2.0))).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(trimmed.note.as_deref(), Some("Exact cut (re-encoded)"));
+    assert_eq!(t.video_codec.as_deref(), Some("h264"));
+    assert_eq!(t.audio_codec.as_deref(), Some("aac"));
+    assert_duration(&t, 2.0);
+
+    let squeezed = run(&h264, &settings(50), JobKind::Squeeze, OutputMode::CopyBeside, Some(from_zero(2.0))).await;
+    assert_duration(&probe(&squeezed.output_path).await, 2.0);
+
+    let xvid = env.make_format(
+        "divx.avi",
+        &["-c:v", "mpeg4", "-vtag", "XVID", "-b:v", "3M"],
+        Some(&["-c:a", "libmp3lame"]),
+    );
+    let trimmed = run(&xvid, &settings(50), JobKind::Trim, OutputMode::CopyBeside, Some(from_zero(2.0))).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(t.video_codec.as_deref(), Some("h264"));
+    assert_eq!(t.audio_codec.as_deref(), Some("aac"));
+    assert_duration(&t, 2.0);
+}
+
+#[tokio::test]
+async fn undecodable_streams_get_a_plain_error() {
+    let test = "undecodable_streams_get_a_plain_error";
+    let Some(env) = setup(test) else { return };
+    // 24-bit big-endian PCM, as some cameras write; the bundled build has no
+    // decoder for it.
+    let pcm = env.make_format(
+        "pcm24.mov",
+        &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "3M"],
+        Some(&["-c:a", "pcm_s24be"]),
+    );
+    let err = job_error(&pcm, &CompressionSettings::with_target_bytes(256 * 1024), JobKind::Squeeze).await;
+    assert!(err.contains("audio (pcm_s24be)") && err.contains("Mute audio"), "{err}");
+    // Muting drops the stream, so the video still goes through.
+    let (result, out) = squeeze(&pcm, &muted(50)).await;
+    assert!(!result.skipped);
+    assert_eq!(out.audio_track_count, 0);
+
+    let av1 = ["libsvtav1", "libaom-av1"].into_iter().find(|e| env.has_encoder(e));
+    let Some(av1) = av1 else {
+        eprintln!("skipping the AV1 half of {test}: system ffmpeg has no AV1 encoder");
+        return;
+    };
+    let mut opts = vec!["-c:v", av1, "-b:v", "1M"];
+    opts.extend(if av1 == "libsvtav1" { ["-preset", "12"] } else { ["-cpu-used", "8"] });
+    let src = env.make_format("av1.mp4", &opts, Some(&["-c:a", "aac"]));
+    let err = job_error(&src, &muted(50), JobKind::Squeeze).await;
+    assert!(err.contains("video (av1)"), "{err}");
+    let err = job_error(&src, &muted(50), JobKind::Trim).await;
+    assert!(err.contains("video (av1)"), "{err}");
+}
+
+#[tokio::test]
+async fn phone_3gp_squeezes_and_trims() {
+    let Some(env) = setup("phone_3gp_squeezes_and_trims") else { return };
+    let src = env.make_format(
+        "VID_0001.3gp",
+        &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "3M"],
+        Some(&["-c:a", "aac"]),
+    );
+    let s = CompressionSettings::with_target_bytes(std::fs::metadata(&src).expect("src").len() / 2);
+    let (result, out) = squeeze(&src, &s).await;
+    assert!(!result.skipped);
+    assert!(result.output_path.ends_with("VID_0001-squeezed.mp4"), "{}", result.output_path);
+    assert_eq!(out.video_codec.as_deref(), Some("h264"));
+    assert_eq!(out.audio_codec.as_deref(), Some("aac"));
+    assert_duration(&out, 4.0);
+
+    let trimmed = run(&src, &settings(50), JobKind::Trim, OutputMode::CopyBeside, Some(from_zero(2.0))).await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(t.audio_codec.as_deref(), Some("aac"));
+    assert!((t.duration_seconds - 2.0).abs() <= 0.35, "duration {}", t.duration_seconds);
+}

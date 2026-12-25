@@ -117,6 +117,16 @@ fn media_from_probe(path: &Path, probe: FfprobeJson) -> Result<Media, AppError> 
             .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
             .map(stream_bitrate)
             .collect(),
+        audio_codecs: probe
+            .streams
+            .iter()
+            .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
+            .filter_map(|stream| stream.codec_name.clone())
+            .collect(),
+        container: probe
+            .format
+            .as_ref()
+            .and_then(|format| format.format_name.clone()),
     })
 }
 
@@ -199,6 +209,7 @@ struct FfprobeStream {
 struct FfprobeFormat {
     duration: Option<String>,
     size: Option<String>,
+    format_name: Option<String>,
 }
 
 #[cfg(test)]
@@ -261,6 +272,7 @@ mod tests {
             format: Some(FfprobeFormat {
                 duration: Some("10.0".to_string()),
                 size: Some("10000000".to_string()),
+                format_name: None,
             }),
         };
         let media = media_from_probe(Path::new("missing-file.mp4"), probe).expect("media");
