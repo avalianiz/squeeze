@@ -166,7 +166,8 @@ jobs:
           mkdir -p src-tauri/binaries
           PKG="$RUNNER_TEMP/sidecar/squeeze-ffmpeg-${{ matrix.target }}.${{ matrix.package }}"
           if [[ "${{ matrix.package }}" == "zip" ]]; then
-            unzip -o "$PKG" -d src-tauri/binaries
+            # Git Bash on the Windows runners has no unzip.
+            python -m zipfile -e "$PKG" src-tauri/binaries
           else
             tar -xzf "$PKG" -C src-tauri/binaries
           fi
@@ -193,7 +194,7 @@ jobs:
         run: |
           EXE=""
           [[ "${{ matrix.target }}" == *windows* ]] && EXE=".exe"
-          ./scripts/ffmpeg/verify-capabilities.sh \
+          bash scripts/ffmpeg/verify-capabilities.sh \
             "src-tauri/binaries/ffmpeg-${{ matrix.target }}$EXE" \
             "src-tauri/binaries/ffprobe-${{ matrix.target }}$EXE"
 

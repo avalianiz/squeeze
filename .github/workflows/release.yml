@@ -173,7 +173,8 @@ jobs:
           ASSET="squeeze-ffmpeg-${TARGET}.${EXT}"
           bash scripts/ffmpeg/sidecars.sh download "$ASSET" /tmp/ffmpeg-dl "$TAG"
           if [[ "$EXT" == "zip" ]]; then
-            unzip -o "/tmp/ffmpeg-dl/$ASSET" -d src-tauri/binaries
+            # Git Bash on the Windows runners has no unzip.
+            python -m zipfile -e "/tmp/ffmpeg-dl/$ASSET" src-tauri/binaries
           else
             tar -xzf "/tmp/ffmpeg-dl/$ASSET" -C src-tauri/binaries
           fi

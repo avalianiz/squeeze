@@ -80,7 +80,8 @@ jobs:
           ASSET="squeeze-ffmpeg-x86_64-pc-windows-msvc.zip"
           bash scripts/ffmpeg/sidecars.sh download "$ASSET" "$RUNNER_TEMP/ffmpeg-dl"
           mkdir -p src-tauri/binaries
-          unzip -o "$RUNNER_TEMP/ffmpeg-dl/$ASSET" -d src-tauri/binaries
+          # Git Bash on the Windows runners has no unzip.
+          python -m zipfile -e "$RUNNER_TEMP/ffmpeg-dl/$ASSET" src-tauri/binaries
           ls -lh src-tauri/binaries/
           src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe -hide_banner -version | sed -n 1p
           src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe -hide_banner -version | sed -n 1p
