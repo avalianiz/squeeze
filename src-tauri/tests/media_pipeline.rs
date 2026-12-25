@@ -502,3 +502,210 @@ async fn keeps_backup_when_the_final_file_is_broken() {
     assert!(err.is_err());
     assert!(backup.exists(), "backup must survive when the final file is invalid");
 }
+
+fn has_temp_leftovers(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("read dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp-compressed") || name.contains(".retry"))
+        .collect()
+}
+
+#[tokio::test]
+async fn replace_mov_becomes_mp4() {
+    let Some(env) = setup("replace_mov_becomes_mp4") else { return };
+    let src = env.make(Clip {
+        name: "clip.mov",
+        fps: 120,
+        ..Clip::default()
+    });
+    let final_path = env.dir.join("clip.mp4");
+    let backup = env.dir.join("clip.squeeze-backup.mov");
+
+    let result = run(&src, &settings(50), JobKind::Squeeze, OutputMode::Replace, None).await;
+    assert_eq!(Path::new(&result.output_path), final_path.as_path());
+    assert!(!src.exists(), "the .mov should be replaced");
+    assert!(!backup.exists(), "no backup should be left");
+    let out = probe(&final_path).await;
+    assert!((fps(&out) - 60.0).abs() < 0.5, "fps {}", fps(&out));
+    assert_eq!(out.audio_track_count, 1);
+    assert_duration(&out, 3.0);
+    assert!(has_temp_leftovers(&env.dir).is_empty());
+}
+
+#[tokio::test]
+async fn replace_mov_crash_before_the_mp4_landed() {
+    let Some(env) = setup("replace_mov_crash_before_the_mp4_landed") else { return };
+    let src = env.make(Clip {
+        name: "clip.mov",
+        fps: 120,
+        ..Clip::default()
+    });
+    let final_path = env.dir.join("clip.mp4");
+    let backup = env.dir.join("clip.squeeze-backup.mov");
+    // The original became the backup, then the app died before the .mp4 was
+    // moved into place.
+    std::fs::rename(&src, &backup).expect("fake crash");
+
+    let result = run(&src, &settings(50), JobKind::Squeeze, OutputMode::Replace, None).await;
+    assert_eq!(Path::new(&result.output_path), final_path.as_path());
+    assert!(!src.exists());
+    assert!(!backup.exists());
+    let out = probe(&final_path).await;
+    assert_duration(&out, 3.0);
+}
+
+#[tokio::test]
+async fn replace_mov_crash_after_the_mp4_landed() {
+    let Some(env) = setup("replace_mov_crash_after_the_mp4_landed") else { return };
+    let src = env.make(Clip {
+        name: "clip.mov",
+        fps: 120,
+        ..Clip::default()
+    });
+    let final_path = env.dir.join("clip.mp4");
+    let backup = env.dir.join("clip.squeeze-backup.mov");
+
+    // A finished replace, then put the backup back as if the app died before
+    // deleting it.
+    run(&src, &settings(50), JobKind::Squeeze, OutputMode::Replace, None).await;
+    let original_bytes = std::fs::read(&final_path).expect("final");
+    let finished = probe(&final_path).await;
+    env.make(Clip {
+        name: "clip.squeeze-backup.mov",
+        fps: 120,
+        ..Clip::default()
+    });
+    assert!(!src.exists() && backup.exists() && final_path.exists());
+
+    // Recovery can't tell this .mp4 from one the user made, so it restores
+    // the .mov and the replace then refuses to overwrite the .mp4. Nothing is
+    // lost: both files are still there and both play.
+    let err = ffmpeg::run_job(
+        &src,
+        &settings(50),
+        OutputMode::Replace,
+        None,
+        None,
+        JobKind::Squeeze,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+    )
+    .await
+    .expect_err("the .mp4 is in the way");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert!(src.exists(), "the .mov should be restored");
+    assert!(!backup.exists());
+    assert_duration(&probe(&src).await, 3.0);
+    assert_eq!(std::fs::read(&final_path).expect("final"), original_bytes);
+    assert_duration(&finished, 3.0);
+    assert!(has_temp_leftovers(&env.dir).is_empty());
+}
+
+#[tokio::test]
+async fn keeps_every_audio_track() {
+    let Some(env) = setup("keeps_every_audio_track") else { return };
+    let src = env.dir.join("two-tracks.mp4");
+    let args: Vec<String> = [
+        "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=10",
+        "-f", "lavfi", "-i", "sine=f=440:d=10",
+        "-f", "lavfi", "-i", "sine=f=880:d=10",
+        "-map", "0:v", "-map", "1:a", "-map", "2:a",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "4M",
+        "-c:a", "aac", "-b:a", "192k", "-shortest",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain([src.display().to_string()])
+    .collect();
+    assert!(env.system(&args), "couldn't generate two-tracks.mp4");
+    assert_eq!(probe(&src).await.audio_track_count, 2);
+
+    let (result, out) = squeeze(&src, &settings(2)).await;
+    assert!(!result.skipped);
+    assert_eq!(out.audio_track_count, 2);
+    assert!(result.output_size_bytes <= 2 * MB, "{} bytes", result.output_size_bytes);
+    assert_duration(&out, 10.0);
+    std::fs::remove_file(&result.output_path).expect("clean up");
+
+    let mut mute = settings(2);
+    mute.mute_audio = true;
+    let (result, out) = squeeze(&src, &mute).await;
+    assert!(!result.skipped);
+    assert_eq!(out.audio_track_count, 0);
+    assert!(result.output_size_bytes <= 2 * MB, "{} bytes", result.output_size_bytes);
+    assert_duration(&out, 10.0);
+}
+
+#[tokio::test]
+async fn cancel_mid_encode_leaves_no_temp_files() {
+    let Some(env) = setup("cancel_mid_encode_leaves_no_temp_files") else { return };
+    // Long enough that the encode is still running when the flag is set.
+    let src = env.make(Clip {
+        seconds: 60.0,
+        video_opts: &["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-b:v", "6M"],
+        ..Clip::default()
+    });
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let started = Arc::new(AtomicBool::new(false));
+    let seen = started.clone();
+    let result = ffmpeg::run_job(
+        &src,
+        &settings(5),
+        OutputMode::CopyBeside,
+        None,
+        None,
+        JobKind::Squeeze,
+        cancel,
+        move |elapsed, _, _| {
+            if elapsed > 0.5 {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        },
+    )
+    .await;
+
+    assert!(started.load(std::sync::atomic::Ordering::SeqCst), "progress never started");
+    assert!(
+        matches!(result, Err(squeeze_lib::error::AppError::Cancelled)),
+        "expected Cancelled, got {result:?}"
+    );
+    let leftovers = has_temp_leftovers(&env.dir);
+    assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
+    assert!(!env.dir.join("clip-squeezed.mp4").exists());
+    assert!(src.exists());
+}
+
+#[tokio::test]
+async fn variable_frame_rate_is_not_raised_to_60() {
+    let Some(env) = setup("variable_frame_rate_is_not_raised_to_60") else { return };
+    // Like a phone clip: a 600 Hz timescale and frames at irregular times,
+    // about 30 a second on average. ffprobe reports r_frame_rate as 600/1.
+    let src = env.make(Clip {
+        name: "vfr.mov",
+        fps: 1000,
+        seconds: 4.0,
+        audio: false,
+        video_opts: &[
+            "-vf", "select='lt(random(0),0.03)'",
+            "-fps_mode", "vfr",
+            "-video_track_timescale", "600",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "4M",
+        ],
+        ..Clip::default()
+    });
+    let source = probe(&src).await;
+    let source_fps = fps(&source);
+    assert!(source_fps > 20.0 && source_fps < 40.0, "source avg fps {source_fps}");
+
+    let (result, out) = squeeze(&src, &settings(1)).await;
+    assert!(!result.skipped);
+    assert!(fps(&out) < 40.0, "fps raised to {}", fps(&out));
+    assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+    assert_duration(&out, source.duration_seconds);
+    assert!(result.output_size_bytes <= MB);
+}
