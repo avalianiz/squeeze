@@ -111,6 +111,12 @@ fn media_from_probe(path: &Path, probe: FfprobeJson) -> Result<Media, AppError> 
             .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
             .count(),
         video_bitrate_bps,
+        audio_codecs: probe
+            .streams
+            .iter()
+            .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
+            .filter_map(|stream| stream.codec_name.clone())
+            .collect(),
         container: probe
             .format
             .as_ref()

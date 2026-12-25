@@ -648,6 +648,14 @@ where
 /// or won't play on phones and Apple devices, so it is re-encoded.
 const COPY_VIDEO_CODECS: &[&str] = &["h264", "hevc"];
 
+/// Audio codecs a trim may copy. PCM, ALAC, FLAC, Opus, Vorbis and AC-3 do go
+/// into an mp4, but many players then show the video with no sound (PCM comes
+/// out as "ipcm"), so those are re-encoded to AAC even when the video is copied.
+const COPY_AUDIO_CODECS: &[&str] = &["aac", "mp3"];
+
+/// What a re-encoded audio track gets inside an otherwise copied trim.
+const COPY_REENCODE_AUDIO_BPS: u32 = 160_000;
+
 /// AVI keeps no presentation timestamps, so H.264 with B-frames copied out of
 /// it lands in the mp4 with broken timing. Only containers that carry them are
 /// copied from.
@@ -661,6 +669,13 @@ fn video_copies_into_mp4(media: &Media) -> bool {
             .any(|n| matches!(n, "mov" | "mp4" | "matroska" | "flv"))
     });
     codec_ok && container_ok
+}
+
+fn audio_copies_into_mp4(media: &Media) -> bool {
+    media
+        .audio_codecs
+        .iter()
+        .all(|codec| COPY_AUDIO_CODECS.contains(&codec.as_str()))
 }
 
 fn copy_edit_args(
@@ -699,6 +714,14 @@ fn copy_edit_args(
         // Apple only plays HEVC in an mp4 tagged hvc1; mkv sources and
         // ffmpeg's default give hev1.
         args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
+    }
+    if !mute && !audio_copies_into_mp4(media) {
+        args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            COPY_REENCODE_AUDIO_BPS.to_string(),
+        ]);
     }
     args.extend([
         "-avoid_negative_ts".to_string(),
@@ -1196,6 +1219,7 @@ mod tests {
             audio_codec: Some("aac".to_string()),
             audio_track_count: 1,
             video_bitrate_bps: Some(8_000_000),
+            audio_codecs: vec!["aac".to_string()],
             container: Some("mov,mp4,m4a,3gp,3g2,mj2".to_string()),
         }
     }
@@ -1444,6 +1468,26 @@ mod tests {
         let mut unknown = h264_mp4.clone();
         unknown.container = None;
         assert!(!video_copies_into_mp4(&unknown));
+    }
+
+    #[test]
+    fn copy_args_reencode_audio_mp4_players_skip() {
+        let mut m = media(Some(30.0), Some("yuv420p"));
+        let cut = trim(0.0, 2.0);
+        let args = copy_edit_args(Path::new("in.mov"), Path::new("out.mp4"), &m, Some(&cut), false);
+        assert!(!args.iter().any(|a| a == "-c:a"));
+
+        for codec in ["pcm_s16le", "alac", "flac", "opus", "vorbis", "ac3"] {
+            m.audio_codecs = vec!["aac".to_string(), codec.to_string()];
+            let args =
+                copy_edit_args(Path::new("in.mov"), Path::new("out.mp4"), &m, Some(&cut), false);
+            assert_eq!(arg_after(&args, "-c"), Some("copy"), "{codec}");
+            assert_eq!(arg_after(&args, "-c:a"), Some("aac"), "{codec}");
+            assert!(pos(&args, "-c:a") > pos(&args, "-c"));
+        }
+        // Muted: nothing to re-encode.
+        let args = copy_edit_args(Path::new("in.mov"), Path::new("out.mp4"), &m, Some(&cut), true);
+        assert!(!args.iter().any(|a| a == "-c:a"));
     }
 
     #[test]
