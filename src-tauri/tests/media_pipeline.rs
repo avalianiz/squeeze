@@ -749,4 +749,24 @@ async fn variable_frame_rate_is_not_raised_to_60() {
     assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
     assert_duration(&out, source.duration_seconds);
     assert!(result.output_size_bytes <= MB);
+    // No frames dropped or duplicated (the default fps_mode dropped ~25% here).
+    let (before, after) = (frame_count(&src), frame_count(Path::new(&result.output_path)));
+    assert_eq!(before, after, "source {before} frames, output {after}");
+}
+
+/// Decoded video frame count, read with the bundled ffprobe.
+fn frame_count(path: &Path) -> u64 {
+    let ffprobe = binaries::find("ffprobe").expect("bundled ffprobe");
+    let out = Command::new(ffprobe)
+        .args([
+            "-v", "error", "-select_streams", "v:0", "-count_frames",
+            "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffprobe");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("frame count")
 }

@@ -790,6 +790,11 @@ fn exact_edit_args(
         (video_bps * 2).to_string(),
         "-pix_fmt".to_string(),
         "yuv420p".to_string(),
+        // Keep every frame's timestamp. The default can drop frames from
+        // phone clips with irregular frame timing. When the fps filter runs,
+        // its output is already constant rate.
+        "-fps_mode".to_string(),
+        "passthrough".to_string(),
     ]);
 
     if let Some(fps) = fps_filter(None, source_fps) {
@@ -892,6 +897,11 @@ fn encode_args(
         (plan.video_bitrate_bps * 2).to_string(),
         "-pix_fmt".to_string(),
         "yuv420p".to_string(),
+        // Keep every frame's timestamp. The default can drop frames from
+        // phone clips with irregular frame timing. When the fps filter runs,
+        // its output is already constant rate.
+        "-fps_mode".to_string(),
+        "passthrough".to_string(),
     ]);
 
     if !mute {
@@ -1433,5 +1443,30 @@ mod tests {
             exact_video_bitrate_bps(&m, 128_000),
             source_video_bitrate_bps(m.size_bytes, m.duration_seconds, 128_000)
         );
+    }
+
+    #[test]
+    fn reencodes_keep_source_frame_timing() {
+        let settings = CompressionSettings::default_target();
+        let squeeze = encode_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &settings,
+            &plan(2_000_000, 128_000),
+            None,
+            1,
+            Some(30.0),
+        );
+        assert_eq!(arg_after(&squeeze, "-fps_mode"), Some("passthrough"));
+        let exact = exact_edit_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            3_000_000,
+            None,
+            true,
+            Some(30.0),
+            &[],
+        );
+        assert_eq!(arg_after(&exact, "-fps_mode"), Some("passthrough"));
     }
 }
