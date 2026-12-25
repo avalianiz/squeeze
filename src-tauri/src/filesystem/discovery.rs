@@ -2,12 +2,16 @@ use std::path::{Path, PathBuf};
 
 use crate::error::AppError;
 
-/// Only what the bundled ffmpeg can open: 3gp and 3g2 go through its mov
-/// demuxer. MPEG-TS (.ts, .mts, .m2ts), MPEG-PS (.mpg, .vob), Ogg (.ogv) and
-/// MXF need demuxers the sidecar is built without.
+/// Only what the bundled ffmpeg can open (scripts/ffmpeg/configure-flags.sh):
+/// 3gp, 3g2 and f4v go through its mov demuxer, .ts, .mts and .m2ts through
+/// mpegts, .mpg, .mpeg and .vob through mpegps.
 pub const VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "mov", "webm", "avi", "m4v", "wmv", "flv", "3gp", "3g2",
+    "mp4", "mkv", "mov", "webm", "avi", "m4v", "wmv", "asf", "flv", "f4v", "3gp", "3g2", "ts",
+    "mts", "m2ts", "mpg", "mpeg", "vob", "ogv", "mxf", "dv",
 ];
+
+/// MPEG-TS packets start with this sync byte.
+const TS_SYNC_BYTE: u8 = 0x47;
 
 pub fn path_key(path: &str) -> String {
     let normalized = path.replace('/', "\\");
@@ -71,7 +75,22 @@ fn is_source_video(path: &Path) -> bool {
         return false;
     }
 
+    if name.ends_with(".ts") {
+        // A folder of TypeScript sources should not turn into a queue of
+        // broken videos: only take .ts files that start like MPEG-TS.
+        return starts_with_ts_sync(path);
+    }
+
     has_video_extension(path)
+}
+
+fn starts_with_ts_sync(path: &Path) -> bool {
+    use std::io::Read;
+    let mut first = [0u8; 1];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut first))
+        .map(|_| first[0] == TS_SYNC_BYTE)
+        .unwrap_or(false)
 }
 
 fn is_squeeze_generated_name(file_name_lower: &str) -> bool {
@@ -131,13 +150,29 @@ mod tests {
     }
 
     #[test]
-    fn accepts_phone_3gp_but_not_streams_the_build_cant_open() {
+    fn accepts_phone_camcorder_and_disc_formats() {
         assert!(has_video_extension(Path::new("VID_0001.3gp")));
         assert!(has_video_extension(Path::new("clip.3G2")));
         assert!(has_video_extension(Path::new("IMG_0001.MOV")));
-        for ext in ["ts", "mts", "m2ts", "mpg", "vob", "ogv", "mxf"] {
+        for ext in ["ts", "mts", "m2ts", "mpg", "mpeg", "vob", "ogv", "mxf", "dv"] {
+            assert!(has_video_extension(Path::new(&format!("clip.{ext}"))), "{ext}");
+        }
+        for ext in ["txt", "jpg", "wav", "srt"] {
             assert!(!has_video_extension(Path::new(&format!("clip.{ext}"))), "{ext}");
         }
+    }
+
+    #[test]
+    fn folder_scan_skips_typescript_named_ts() {
+        let dir = std::env::temp_dir().join(format!("squeeze-ts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.ts"), "export const x = 1;\n").unwrap();
+        let mut packet = vec![TS_SYNC_BYTE];
+        packet.resize(188, 0xff);
+        std::fs::write(dir.join("capture.ts"), &packet).unwrap();
+        let found = discover_videos(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, vec![dir.join("capture.ts")]);
     }
 
     #[test]

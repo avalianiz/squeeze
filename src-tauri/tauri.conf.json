@@ -106,6 +106,20 @@
         "description": "3GPP video",
         "mimeType": "video/3gpp",
         "role": "Viewer"
+      },
+      {
+        "ext": ["mts", "m2ts"],
+        "name": "Squeeze.mts",
+        "description": "AVCHD video",
+        "mimeType": "video/mp2t",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["mpg", "mpeg"],
+        "name": "Squeeze.mpg",
+        "description": "MPEG video",
+        "mimeType": "video/mpeg",
+        "role": "Viewer"
       }
     ],
     "windows": {

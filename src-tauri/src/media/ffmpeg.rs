@@ -1203,8 +1203,9 @@ where
 
 /// A plain reason when an ffmpeg log line says a stream can't be decoded by
 /// the bundled build, instead of the cryptic tail of the log. Two shapes:
-/// no decoder at all (e.g. pcm_s24be, adpcm_ima_wav, amr_nb audio), or a
-/// decoder that needs hardware Squeeze doesn't use (the native av1 decoder).
+/// no decoder at all (e.g. wavpack audio, magicyuv video), or a decoder that
+/// needs hardware Squeeze doesn't use (the native av1 decoder, should it ever
+/// be picked over dav1d).
 fn undecodable_stream(line: &str) -> Option<String> {
     let kind = if line.contains("[aist#") {
         "audio"
