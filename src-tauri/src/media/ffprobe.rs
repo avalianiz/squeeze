@@ -111,6 +111,10 @@ fn media_from_probe(path: &Path, probe: FfprobeJson) -> Result<Media, AppError> 
             .filter(|stream| stream.codec_type.as_deref() == Some("audio"))
             .count(),
         video_bitrate_bps,
+        container: probe
+            .format
+            .as_ref()
+            .and_then(|format| format.format_name.clone()),
     })
 }
 
@@ -185,6 +189,7 @@ struct FfprobeStream {
 struct FfprobeFormat {
     duration: Option<String>,
     size: Option<String>,
+    format_name: Option<String>,
 }
 
 #[cfg(test)]

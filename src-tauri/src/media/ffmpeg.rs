@@ -295,9 +295,10 @@ where
     // span at the source bitrate (no target-size squeeze). A cut that starts
     // after 0 is re-encoded immediately, because a keyframe seek can return
     // the right length from the wrong part of the file.
-    // A copy also keeps the source's frame rate and pixel format, so it is only
-    // safe when those already play everywhere.
+    // A copy also keeps the source's frame rate, pixel format and codecs, so it
+    // is only safe when those already play everywhere.
     let copy_is_safe = source_plays_everywhere(&media)
+        && video_copies_into_mp4(&media)
         && active_trim
             .as_ref()
             .map(|range| range.start_seconds <= 0.05)
@@ -309,6 +310,7 @@ where
         match copy_edit_to(
             path,
             &temp,
+            &media,
             active_trim.as_ref(),
             mute,
             duration,
@@ -627,6 +629,7 @@ fn source_video_bitrate_bps(size_bytes: u64, duration_seconds: f64, keep_audio: 
 async fn copy_edit_to<F>(
     input: &Path,
     output: &Path,
+    media: &Media,
     trim: Option<&TrimRange>,
     mute: bool,
     duration_seconds: f64,
@@ -636,11 +639,37 @@ async fn copy_edit_to<F>(
 where
     F: Fn(f64, f64, f64) + Send + Sync,
 {
-    let args = copy_edit_args(input, output, trim, mute);
+    let args = copy_edit_args(input, output, media, trim, mute);
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }
 
-fn copy_edit_args(input: &Path, output: &Path, trim: Option<&TrimRange>, mute: bool) -> Vec<String> {
+/// Video codecs a trim may copy into the mp4 as they are. Anything else (VP8,
+/// VP9, AV1, MPEG-4 Part 2, MJPEG, WMV, FLV1, ...) either doesn't fit in an mp4
+/// or won't play on phones and Apple devices, so it is re-encoded.
+const COPY_VIDEO_CODECS: &[&str] = &["h264", "hevc"];
+
+/// AVI keeps no presentation timestamps, so H.264 with B-frames copied out of
+/// it lands in the mp4 with broken timing. Only containers that carry them are
+/// copied from.
+fn video_copies_into_mp4(media: &Media) -> bool {
+    let codec_ok = media
+        .video_codec
+        .as_deref()
+        .is_some_and(|codec| COPY_VIDEO_CODECS.contains(&codec));
+    let container_ok = media.container.as_deref().is_some_and(|name| {
+        name.split(',')
+            .any(|n| matches!(n, "mov" | "mp4" | "matroska" | "flv"))
+    });
+    codec_ok && container_ok
+}
+
+fn copy_edit_args(
+    input: &Path,
+    output: &Path,
+    media: &Media,
+    trim: Option<&TrimRange>,
+    mute: bool,
+) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
 
     if let Some(start) = seek_start(trim) {
@@ -665,9 +694,13 @@ fn copy_edit_args(input: &Path, output: &Path, trim: Option<&TrimRange>, mute: b
         args.extend(["-map".to_string(), "0:a?".to_string()]);
     }
 
+    args.extend(["-c".to_string(), "copy".to_string()]);
+    if media.video_codec.as_deref() == Some("hevc") {
+        // Apple only plays HEVC in an mp4 tagged hvc1; mkv sources and
+        // ffmpeg's default give hev1.
+        args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
+    }
     args.extend([
-        "-c".to_string(),
-        "copy".to_string(),
         "-avoid_negative_ts".to_string(),
         "make_zero".to_string(),
         "-movflags".to_string(),
@@ -1163,6 +1196,7 @@ mod tests {
             audio_codec: Some("aac".to_string()),
             audio_track_count: 1,
             video_bitrate_bps: Some(8_000_000),
+            container: Some("mov,mp4,m4a,3gp,3g2,mj2".to_string()),
         }
     }
 
@@ -1292,6 +1326,7 @@ mod tests {
         let args = copy_edit_args(
             Path::new("in.mp4"),
             Path::new("out.mp4"),
+            &media(Some(30.0), Some("yuv420p")),
             Some(&trim(0.0, 3.0)),
             true,
         );
@@ -1304,6 +1339,7 @@ mod tests {
         let args = copy_edit_args(
             Path::new("in.mp4"),
             Path::new("out.mp4"),
+            &media(Some(30.0), Some("yuv420p")),
             Some(&trim(1.5, 3.0)),
             true,
         );
@@ -1387,5 +1423,36 @@ mod tests {
             undecodable_stream("[vist#0:0/h264 @ 0] [dec:h264 @ 0] Error submitting packet to decoder: Invalid data found when processing input"),
             None
         );
+    }
+
+    #[test]
+    fn trims_copy_only_codecs_that_play_in_mp4() {
+        let h264_mp4 = media(Some(30.0), Some("yuv420p"));
+        assert!(video_copies_into_mp4(&h264_mp4));
+        for codec in ["vp8", "vp9", "av1", "mpeg4", "mjpeg", "wmv2", "flv1", "prores"] {
+            let mut m = h264_mp4.clone();
+            m.video_codec = Some(codec.to_string());
+            assert!(!video_copies_into_mp4(&m), "{codec}");
+        }
+        let mut mkv_hevc = h264_mp4.clone();
+        mkv_hevc.video_codec = Some("hevc".to_string());
+        mkv_hevc.container = Some("matroska,webm".to_string());
+        assert!(video_copies_into_mp4(&mkv_hevc));
+        let mut avi = h264_mp4.clone();
+        avi.container = Some("avi".to_string());
+        assert!(!video_copies_into_mp4(&avi));
+        let mut unknown = h264_mp4.clone();
+        unknown.container = None;
+        assert!(!video_copies_into_mp4(&unknown));
+    }
+
+    #[test]
+    fn copied_hevc_is_tagged_hvc1() {
+        let mut m = media(Some(30.0), Some("yuv420p"));
+        let args = copy_edit_args(Path::new("in.mp4"), Path::new("out.mp4"), &m, None, true);
+        assert!(!args.iter().any(|a| a == "-tag:v"));
+        m.video_codec = Some("hevc".to_string());
+        let args = copy_edit_args(Path::new("in.mkv"), Path::new("out.mp4"), &m, None, true);
+        assert_eq!(arg_after(&args, "-tag:v"), Some("hvc1"));
     }
 }

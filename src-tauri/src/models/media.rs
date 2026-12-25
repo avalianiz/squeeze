@@ -18,4 +18,7 @@ pub struct Media {
     /// otherwise the file's average minus its audio.
     #[serde(default)]
     pub video_bitrate_bps: Option<u64>,
+    /// ffprobe's format name, such as "mov,mp4,m4a,3gp,3g2,mj2" or "avi".
+    #[serde(default)]
+    pub container: Option<String>,
 }
