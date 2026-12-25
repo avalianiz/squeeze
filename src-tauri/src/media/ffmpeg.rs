@@ -941,14 +941,20 @@ where
     let stderr_task = tauri::async_runtime::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         let mut tail = String::new();
+        // The tail gets cleared as it grows, and the line that says why can
+        // come long before the end, so it is kept on its own.
+        let mut undecodable = None;
         while let Ok(Some(line)) = lines.next_line().await {
+            if undecodable.is_none() {
+                undecodable = undecodable_stream(&line);
+            }
             if tail.len() > 2000 {
                 tail.clear();
             }
             tail.push_str(&line);
             tail.push('\n');
         }
-        tail
+        (tail, undecodable)
     });
 
     let mut lines = BufReader::new(stdout).lines();
@@ -974,7 +980,7 @@ where
         .await
         .map_err(|e| AppError::EncodingFailed(e.to_string()))?;
 
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    let (stderr_tail, undecodable) = stderr_task.await.unwrap_or_default();
 
     if cancel.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(output);
@@ -983,6 +989,9 @@ where
 
     if !status.success() {
         let _ = std::fs::remove_file(output);
+        if let Some(reason) = undecodable {
+            return Err(AppError::EncodingFailed(reason));
+        }
         let msg = stderr_tail.trim();
         return Err(AppError::EncodingFailed(if msg.is_empty() {
             format!("exited with {status}")
@@ -998,6 +1007,36 @@ where
     }
 
     Ok(())
+}
+
+/// A plain reason when an ffmpeg log line says a stream can't be decoded by
+/// the bundled build, instead of the cryptic tail of the log. Two shapes:
+/// no decoder at all (e.g. pcm_s24be, adpcm_ima_wav, amr_nb audio), or a
+/// decoder that needs hardware Squeeze doesn't use (the native av1 decoder).
+fn undecodable_stream(line: &str) -> Option<String> {
+    let kind = if line.contains("[aist#") {
+        "audio"
+    } else if line.contains("[vist#") {
+        "video"
+    } else {
+        return None;
+    };
+    let codec = if let Some((_, codec)) = line.split_once("no decoder found for: ") {
+        codec.trim().to_string()
+    } else if line.contains("Error submitting packet to decoder: Function not implemented") {
+        let (_, rest) = line.split_once("[dec:")?;
+        rest.split([' ', ']']).next()?.to_string()
+    } else {
+        return None;
+    };
+    let hint = if kind == "audio" {
+        " Turn on Mute audio to keep just the video."
+    } else {
+        ""
+    };
+    Some(format!(
+        "Squeeze can't decode this file's {kind} ({codec}).{hint}"
+    ))
 }
 
 // ffmpeg out_time_ms is often microseconds despite the name.
@@ -1329,5 +1368,24 @@ mod tests {
         assert!((muted as i64 - 8_000_000).abs() < 2);
         let with_audio = source_video_bitrate_bps(4_000_000, 4.0, true);
         assert!((with_audio as i64 - 7_840_000).abs() < 2);
+    }
+
+    #[test]
+    fn names_streams_the_build_cannot_decode() {
+        let audio = "[aist#0:1/pcm_s24be @ 000001b742a33000] Decoding requested, but no decoder found for: pcm_s24be";
+        assert_eq!(
+            undecodable_stream(audio).as_deref(),
+            Some("Squeeze can't decode this file's audio (pcm_s24be). Turn on Mute audio to keep just the video.")
+        );
+        let av1 = "[vist#0:0/av1 @ 00000228c7a471c0] [dec:av1 @ 00000228c628ad40] Error submitting packet to decoder: Function not implemented";
+        assert_eq!(
+            undecodable_stream(av1).as_deref(),
+            Some("Squeeze can't decode this file's video (av1).")
+        );
+        assert_eq!(undecodable_stream("[out#0/mp4 @ 0] Conversion failed!"), None);
+        assert_eq!(
+            undecodable_stream("[vist#0:0/h264 @ 0] [dec:h264 @ 0] Error submitting packet to decoder: Invalid data found when processing input"),
+            None
+        );
     }
 }
