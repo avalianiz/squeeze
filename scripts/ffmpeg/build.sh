@@ -55,29 +55,95 @@ esac
 cd "$WORK_DIR"
 echo "WORK_DIR=$WORK_DIR OUT_DIR=$OUT_DIR TARGET=$TARGET JOBS=$JOBS"
 
-fetch_x264() {
-  if [[ -d x264/.git ]]; then
-    echo "x264 already present"
+# Check out exactly COMMIT of URL into DIR. A shallow fetch is enough for
+# FFmpeg and dav1d; x264 needs its history to compute its version string.
+fetch_pinned() {
+  local dir="$1" url="$2" commit="$3" depth="${4:-1}"
+  if [[ -d "$dir/.git" && "$(git -C "$dir" rev-parse HEAD 2>/dev/null)" == "$commit" ]]; then
+    echo "$dir already at $commit"
     return 0
   fi
-  rm -rf x264
-  echo "Cloning x264..."
-  # Prefer GitHub mirror (more reliable on Actions than code.videolan.org).
-  if git clone --depth 1 https://github.com/mirror/x264.git x264; then
-    return 0
+  rm -rf "$dir"
+  echo "Fetching $dir $commit from $url"
+  git init -q "$dir"
+  git -C "$dir" remote add origin "$url"
+  local depth_args=()
+  [[ "$depth" != "full" ]] && depth_args=(--depth "$depth")
+  local attempt
+  for attempt in 1 2 3; do
+    if git -C "$dir" fetch -q "${depth_args[@]}" origin "$commit"; then
+      break
+    fi
+    [[ "$attempt" == 3 ]] && { echo "error: could not fetch $commit from $url" >&2; exit 1; }
+    sleep $((attempt * 10))
+  done
+  git -C "$dir" checkout -q --detach FETCH_HEAD
+  local got
+  got="$(git -C "$dir" rev-parse HEAD)"
+  if [[ "$got" != "$commit" ]]; then
+    echo "error: $dir is at $got, expected $commit" >&2
+    exit 1
   fi
-  git clone --depth 1 https://code.videolan.org/videolan/x264.git x264
 }
 
-fetch_ffmpeg() {
-  local tag="n${FFMPEG_VERSION}"
-  if [[ -d ffmpeg/.git ]]; then
-    echo "ffmpeg already present"
-    return 0
+# Fail when versions.env names a tag that does not point at the pinned commit.
+check_tag() {
+  local url="$1" tag="$2" commit="$3"
+  local got
+  got="$(git ls-remote "$url" "refs/tags/${tag}^{}" | cut -f1)"
+  [[ -z "$got" ]] && got="$(git ls-remote "$url" "refs/tags/${tag}" | cut -f1)"
+  if [[ "$got" != "$commit" ]]; then
+    echo "error: tag $tag of $url is ${got:-missing}, versions.env pins $commit" >&2
+    exit 1
   fi
-  rm -rf ffmpeg
-  echo "Cloning FFmpeg $tag..."
-  git clone --depth 1 --branch "$tag" https://github.com/FFmpeg/FFmpeg.git ffmpeg
+}
+
+fetch_sources() {
+  check_tag https://github.com/FFmpeg/FFmpeg.git "n${FFMPEG_VERSION}" "$FFMPEG_COMMIT"
+  check_tag https://code.videolan.org/videolan/dav1d.git "${DAV1D_VERSION}" "$DAV1D_COMMIT"
+  fetch_pinned ffmpeg https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_COMMIT"
+  fetch_pinned dav1d https://code.videolan.org/videolan/dav1d.git "$DAV1D_COMMIT"
+  check_tag https://github.com/madler/zlib.git "v${ZLIB_VERSION}" "$ZLIB_COMMIT"
+  fetch_pinned zlib https://github.com/madler/zlib.git "$ZLIB_COMMIT"
+  fetch_pinned x264 https://code.videolan.org/videolan/x264.git "$X264_COMMIT" full
+}
+
+# Static zlib for Linux and Windows. macOS links the zlib that ships with the OS.
+build_zlib() {
+  local prefix="$1" chost="${2:-}"
+  pushd zlib >/dev/null
+  make distclean >/dev/null 2>&1 || true
+  echo "Configuring zlib..."
+  if [[ -n "$chost" ]]; then
+    CHOST="$chost" ./configure --static --prefix="$prefix"
+  else
+    CFLAGS="${CFLAGS:-} -fPIC -O2" ./configure --static --prefix="$prefix"
+  fi
+  make -j"$JOBS" libz.a
+  make install
+  popd >/dev/null
+}
+
+# Build static dav1d into PREFIX. CROSS_FILE is an optional meson cross file.
+build_dav1d() {
+  local prefix="$1" cross_file="${2:-}"
+  local build_dir="$WORK_DIR/dav1d-build-$TARGET"
+  rm -rf "$build_dir"
+  local cross_args=()
+  [[ -n "$cross_file" ]] && cross_args=(--cross-file "$cross_file")
+  echo "Configuring dav1d..."
+  meson setup "$build_dir" dav1d \
+    "${cross_args[@]}" \
+    --prefix="$prefix" \
+    --libdir=lib \
+    --buildtype=release \
+    --default-library=static \
+    -Denable_tools=false \
+    -Denable_tests=false \
+    -Denable_examples=false \
+    -Denable_docs=false
+  ninja -C "$build_dir" -j "$JOBS"
+  ninja -C "$build_dir" install
 }
 
 require_x264_pc() {
@@ -108,6 +174,11 @@ require_x264_pc() {
     exit 1
   }
   echo "x264 version: $(pkg-config --modversion x264)"
+  pkg-config --exists dav1d || {
+    echo "error: pkg-config cannot resolve dav1d" >&2
+    exit 1
+  }
+  echo "dav1d version: $(pkg-config --modversion dav1d)"
   echo "x264 cflags: $(pkg-config --cflags x264)"
   echo "x264 libs: $(pkg-config --libs --static x264)"
 }
@@ -151,6 +222,9 @@ build_ffmpeg_unix() {
   pushd ffmpeg >/dev/null
   make distclean >/dev/null 2>&1 || true
 
+  # Release builds report this version instead of a commit hash.
+  echo "n${FFMPEG_VERSION}" > VERSION
+
   echo "Configuring FFmpeg..."
   if ! ./configure \
     --prefix="$prefix" \
@@ -158,8 +232,14 @@ build_ffmpeg_unix() {
     --extra-cflags="-I${prefix}/include" \
     --extra-ldflags="-L${prefix}/lib" \
     "${SQUEEZE_FFMPEG_CONFIGURE_FLAGS[@]}" \
-    "$@"; then
+    "$@" | tee "$WORK_DIR/configure-$TARGET.log"; then
     dump_ffmpeg_config_log
+    exit 1
+  fi
+  # configure only warns about a component name it does not know, and the
+  # component is then silently left out.
+  if grep 'did not match anything' "$WORK_DIR/configure-$TARGET.log"; then
+    echo "error: configure-flags.sh names components this FFmpeg does not have" >&2
     exit 1
   fi
 
@@ -198,28 +278,21 @@ install_sidecars() {
 
 verify_sidecars() {
   local ffmpeg_dst="$OUT_DIR/ffmpeg-${TARGET}${EXE_SUFFIX}"
+  local ffprobe_dst="$OUT_DIR/ffprobe-${TARGET}${EXE_SUFFIX}"
   if [[ "$TARGET" == *windows* && "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* && "$(uname -s)" != CYGWIN* ]]; then
-    echo "Skipping runtime verify for cross-built Windows binaries."
+    echo "Skipping runtime verify for cross-built Windows binaries (the test job runs them on Windows)."
     return 0
   fi
-  if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]]; then
-    echo "Skipping runtime verify for cross-built x86_64 macOS binary."
+  if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]] \
+    && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+    echo "Skipping runtime verify for x86_64 macOS binary (Rosetta is not installed)."
     return 0
   fi
   if [[ "$TARGET" == "aarch64-apple-darwin" && "$(uname -m)" == "x86_64" ]]; then
     echo "Skipping runtime verify for aarch64 binary on x86_64 host."
     return 0
   fi
-
-  "$ffmpeg_dst" -hide_banner -encoders 2>/dev/null | grep -q 'libx264' \
-    || { echo "error: libx264 encoder missing" >&2; exit 1; }
-  "$ffmpeg_dst" -hide_banner -encoders 2>/dev/null | grep -q 'aac' \
-    || { echo "error: aac encoder missing" >&2; exit 1; }
-  "$ffmpeg_dst" -hide_banner -filters 2>/dev/null | grep -q 'scale' \
-    || { echo "error: scale filter missing" >&2; exit 1; }
-  "$ffmpeg_dst" -hide_banner -filters 2>/dev/null | grep -q 'fps' \
-    || { echo "error: fps filter missing" >&2; exit 1; }
-  echo "Runtime verify OK."
+  bash "$ROOT/scripts/ffmpeg/verify-capabilities.sh" "$ffmpeg_dst" "$ffprobe_dst"
 }
 
 case "$TARGET" in
@@ -227,8 +300,9 @@ case "$TARGET" in
     PREFIX="$WORK_DIR/prefix-linux-x64"
     rm -rf "$PREFIX"
     mkdir -p "$PREFIX"
-    fetch_x264
-    fetch_ffmpeg
+    fetch_sources
+    build_zlib "$PREFIX"
+    build_dav1d "$PREFIX"
     build_x264_unix "$PREFIX"
     build_ffmpeg_unix "$PREFIX" --extra-libs="-lpthread -lm"
     install_sidecars "$PREFIX"
@@ -243,8 +317,23 @@ case "$TARGET" in
     PREFIX="$WORK_DIR/prefix-win-x64"
     rm -rf "$PREFIX"
     mkdir -p "$PREFIX"
-    fetch_x264
-    fetch_ffmpeg
+    fetch_sources
+    cat > "$WORK_DIR/mingw64.meson" <<'EOF'
+[binaries]
+c = 'x86_64-w64-mingw32-gcc'
+cpp = 'x86_64-w64-mingw32-g++'
+ar = 'x86_64-w64-mingw32-ar'
+strip = 'x86_64-w64-mingw32-strip'
+windres = 'x86_64-w64-mingw32-windres'
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+EOF
+    build_zlib "$PREFIX" x86_64-w64-mingw32
+    build_dav1d "$PREFIX" "$WORK_DIR/mingw64.meson"
     build_x264_unix "$PREFIX" \
       --host=x86_64-w64-mingw32 \
       --cross-prefix=x86_64-w64-mingw32-
@@ -274,6 +363,13 @@ EOF
       --extra-libs="-static -lx264 -lpthread" \
       --enable-cross-compile
     install_sidecars "$PREFIX"
+    # The binaries cannot run here, but their imports can be read: any
+    # mingw runtime DLL (libwinpthread, libgcc) would be missing on users' PCs.
+    if x86_64-w64-mingw32-objdump -p "$OUT_DIR/ffmpeg-${TARGET}.exe" "$OUT_DIR/ffprobe-${TARGET}.exe" \
+      | grep -i 'DLL Name: lib'; then
+      echo "error: sidecars import non-system DLLs" >&2
+      exit 1
+    fi
     verify_sidecars
     ;;
 
@@ -290,20 +386,34 @@ EOF
     PREFIX="$WORK_DIR/prefix-${TARGET}"
     rm -rf "$PREFIX"
     mkdir -p "$PREFIX"
-    fetch_x264
-    fetch_ffmpeg
+    fetch_sources
 
     if [[ "$host_machine" == "$want_arch" ]]; then
+      build_dav1d "$PREFIX"
       build_x264_unix "$PREFIX"
       build_ffmpeg_unix "$PREFIX" --extra-libs="-lpthread -lm"
     else
       echo "Cross-compiling macOS $want_arch on $host_machine host..."
-      # Cross x264 often cannot find a matching nasm; software asm-less build is fine.
+      cat > "$WORK_DIR/darwin-${want_arch}.meson" <<EOF
+[binaries]
+c = ['clang', '-arch', '${want_arch}']
+cpp = ['clang++', '-arch', '${want_arch}']
+ar = 'ar'
+strip = 'strip'
+
+[host_machine]
+system = 'darwin'
+cpu_family = '${want_arch/arm64/aarch64}'
+cpu = '${want_arch}'
+endian = 'little'
+EOF
+      build_dav1d "$PREFIX" "$WORK_DIR/darwin-${want_arch}.meson"
+      # nasm runs on the build host and assembles x86_64 code for any host,
+      # so cross builds keep x264's hand-written asm (several times faster).
       export CC="clang -arch ${want_arch}"
       export CXX="clang++ -arch ${want_arch}"
       build_x264_unix "$PREFIX" \
         --host="${want_arch}-apple-darwin" \
-        --disable-asm \
         --extra-cflags="-arch ${want_arch}" \
         --extra-ldflags="-arch ${want_arch}"
       build_ffmpeg_unix "$PREFIX" \

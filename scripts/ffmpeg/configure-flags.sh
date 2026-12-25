@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Shared FFmpeg configure flags for Squeeze sidecars.
 # FFmpeg splits --enable-demuxer=a,b on commas — use short names only (mov, matroska).
+# build.sh fails if configure does not know a name, and verify-capabilities.sh
+# checks every name here against the built binary.
 
 # shellcheck disable=SC2034
 SQUEEZE_FFMPEG_CONFIGURE_FLAGS=(
@@ -36,6 +38,9 @@ SQUEEZE_FFMPEG_CONFIGURE_FLAGS=(
   --enable-swresample
 
   --enable-libx264
+  --enable-libdav1d
+  # png and compressed mov headers need zlib; autodetect is off.
+  --enable-zlib
 
   --enable-protocol=file
   --enable-protocol=pipe
@@ -48,6 +53,13 @@ SQUEEZE_FFMPEG_CONFIGURE_FLAGS=(
   --enable-demuxer=flv
   --enable-demuxer=image2
   --enable-demuxer=gif
+  --enable-demuxer=mpegts
+  --enable-demuxer=mpegps
+  --enable-demuxer=mpegvideo
+  --enable-demuxer=ogg
+  --enable-demuxer=mxf
+  --enable-demuxer=dv
+  --enable-demuxer=wav
 
   --enable-muxer=mp4
   --enable-muxer=mov
@@ -70,6 +82,11 @@ SQUEEZE_FFMPEG_CONFIGURE_FLAGS=(
   --enable-parser=vc1
   --enable-parser=mjpeg
   --enable-parser=vp3
+  --enable-parser=dca
+  --enable-parser=mlp
+  --enable-parser=dvaudio
+  --enable-parser=dnxhd
+  --enable-parser=dirac
 
   --enable-decoder=h264
   --enable-decoder=hevc
@@ -93,6 +110,26 @@ SQUEEZE_FFMPEG_CONFIGURE_FLAGS=(
   --enable-decoder=prores
   --enable-decoder=png
   --enable-decoder=gif
+  --enable-decoder=libdav1d
+  --enable-decoder=h263p
+  --enable-decoder=vp6
+  --enable-decoder=vp6f
+  --enable-decoder=vp6a
+  --enable-decoder=dvvideo
+  --enable-decoder=dnxhd
+  --enable-decoder=qtrle
+  --enable-decoder=rawvideo
+  --enable-decoder=v210
+  --enable-decoder=mjpegb
+  --enable-decoder=svq1
+  --enable-decoder=svq3
+  --enable-decoder=cinepak
+  --enable-decoder=msrle
+  --enable-decoder=msvideo1
+  --enable-decoder=huffyuv
+  --enable-decoder=ffvhuff
+  --enable-decoder=ffv1
+  --enable-decoder=utvideo
 
   --enable-decoder=aac
   --enable-decoder=aac_latm
@@ -114,9 +151,33 @@ SQUEEZE_FFMPEG_CONFIGURE_FLAGS=(
   --enable-decoder=pcm_f32le
   --enable-decoder=pcm_bluray
   --enable-decoder=pcm_dvd
+  --enable-decoder=pcm_s24be
+  --enable-decoder=pcm_s32be
+  --enable-decoder=pcm_f32be
+  --enable-decoder=pcm_f64le
+  --enable-decoder=pcm_f64be
+  --enable-decoder=pcm_u8
+  --enable-decoder=pcm_s8
+  --enable-decoder=pcm_alaw
+  --enable-decoder=pcm_mulaw
+  --enable-decoder=adpcm_ima_wav
+  --enable-decoder=adpcm_ima_qt
+  --enable-decoder=adpcm_ms
+  --enable-decoder=mp1
+  --enable-decoder=mp1float
+  --enable-decoder=amrnb
+  --enable-decoder=amrwb
+  --enable-decoder=dca
+  --enable-decoder=truehd
+  --enable-decoder=mlp
+  --enable-decoder=wmapro
+  --enable-decoder=wmalossless
 
   --enable-encoder=libx264
   --enable-encoder=aac
+  # Decode-only checks: ffmpeg -i file -f null -
+  --enable-encoder=wrapped_avframe
+  --enable-encoder=pcm_s16le
 
   --enable-filter=scale
   --enable-filter=fps
@@ -125,16 +186,14 @@ SQUEEZE_FFMPEG_CONFIGURE_FLAGS=(
   --enable-filter=aresample
   --enable-filter=format
   --enable-filter=aformat
-  --enable-filter=buffer
-  --enable-filter=buffersink
-  --enable-filter=abuffer
-  --enable-filter=abuffersink
+  --enable-filter=setparams
+  # Deinterlacer for camcorder, DV and DVD sources.
+  --enable-filter=bwdif
 
   --enable-bsf=aac_adtstoasc
   --enable-bsf=h264_mp4toannexb
   --enable-bsf=hevc_mp4toannexb
   --enable-bsf=extract_extradata
-  --enable-bsf=dump_extra
   --enable-bsf=null
   --enable-bsf=vp9_superframe
   --enable-bsf=vp9_superframe_split

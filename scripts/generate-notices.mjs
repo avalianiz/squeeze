@@ -1,5 +1,5 @@
 /**
- * Write NOTICES.txt from the lockfiles and the pinned FFmpeg/x264 build.
+ * Write NOTICES.txt from the lockfiles and the pinned FFmpeg sidecar build.
  *
  *   npm run notices
  *   npm run notices -- --check
@@ -20,8 +20,19 @@ function readVersions() {
     const match = line.match(/^([A-Z0-9_]+)=(.*)$/);
     if (match) values[match[1]] = match[2].trim();
   }
-  if (!values.FFMPEG_VERSION || !values.X264_VERSION) {
-    throw new Error("scripts/ffmpeg/versions.env is missing FFMPEG_VERSION or X264_VERSION");
+  const required = [
+    "FFMPEG_VERSION",
+    "FFMPEG_COMMIT",
+    "X264_BRANCH",
+    "X264_COMMIT",
+    "DAV1D_VERSION",
+    "DAV1D_COMMIT",
+    "ZLIB_VERSION",
+    "ZLIB_COMMIT",
+  ];
+  const missing = required.filter((key) => !values[key]);
+  if (missing.length) {
+    throw new Error(`scripts/ffmpeg/versions.env is missing ${missing.join(", ")}`);
   }
   return values;
 }
@@ -191,13 +202,41 @@ version 2 or any later version:
 
 https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
 
-Corresponding source is scripts/ffmpeg/ in this repository. FFmpeg is pinned
-to tag n${versions.FFMPEG_VERSION}. x264 is the ${versions.X264_VERSION} branch
-fetched when the sidecars are built (scripts/ffmpeg/versions.env). Rebuild with
-scripts/ffmpeg/build.sh.
+Corresponding source is scripts/ffmpeg/ in this repository, which pins each
+library below to an exact upstream commit (scripts/ffmpeg/versions.env).
+Rebuild with scripts/ffmpeg/build.sh. dav1d and zlib are linked into the same
+binaries under their own permissive licenses.
 
-FFmpeg ${versions.FFMPEG_VERSION} | GPL-2.0-or-later | https://github.com/FFmpeg/FFmpeg
-x264 ${versions.X264_VERSION} | GPL-2.0-or-later | https://code.videolan.org/videolan/x264
+FFmpeg ${versions.FFMPEG_VERSION} (tag n${versions.FFMPEG_VERSION}, commit ${versions.FFMPEG_COMMIT}) | GPL-2.0-or-later | https://github.com/FFmpeg/FFmpeg
+x264 ${versions.X264_BRANCH} branch (commit ${versions.X264_COMMIT}) | GPL-2.0-or-later | https://code.videolan.org/videolan/x264
+dav1d ${versions.DAV1D_VERSION} (commit ${versions.DAV1D_COMMIT}) | BSD-2-Clause | https://code.videolan.org/videolan/dav1d
+zlib ${versions.ZLIB_VERSION} (commit ${versions.ZLIB_COMMIT}) | Zlib | https://github.com/madler/zlib
+
+dav1d license, reproduced as its binary distribution terms require:
+
+Copyright © 2018-2025, VideoLAN and dav1d authors
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 The app also bundles the Manrope font, listed with the shipped JavaScript
 packages. Manrope is under the SIL Open Font License 1.1:
