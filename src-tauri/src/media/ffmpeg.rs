@@ -139,6 +139,7 @@ where
         active_trim,
         media.audio_track_count,
         media.frame_rate,
+        seeks_by_index(&media),
         cancel.clone(),
         &on_progress,
     )
@@ -167,6 +168,7 @@ where
             active_trim,
             media.audio_track_count,
             media.frame_rate,
+            seeks_by_index(&media),
             cancel.clone(),
             &on_progress,
         )
@@ -637,6 +639,39 @@ fn seek_start(trim: Option<&TrimRange>) -> Option<f64> {
         .filter(|start| *start > 0.0005)
 }
 
+/// Containers with an index that lets an input seek land on the keyframe
+/// before the cut. MPEG-TS, MPEG-PS and Ogg have none: an input seek there
+/// can skip the keyframe the cut needs and lose the video, so those decode
+/// from the start and cut on the output side.
+fn seeks_by_index(media: &Media) -> bool {
+    media.container.as_deref().is_some_and(|name| {
+        name.split(',').any(|n| {
+            matches!(n, "mov" | "mp4" | "matroska" | "webm" | "avi" | "asf" | "flv")
+        })
+    })
+}
+
+/// Moves an input `-ss` to just after the input. ffmpeg then decodes from the
+/// start and drops everything before the cut: slower, but exact in any
+/// container.
+fn seek_after_input(mut args: Vec<String>) -> Vec<String> {
+    let (Some(seek), Some(input)) = (
+        args.iter().position(|a| a == "-ss"),
+        args.iter().position(|a| a == "-i"),
+    ) else {
+        return args;
+    };
+    if seek > input || seek + 1 >= args.len() {
+        return args;
+    }
+    let value = args.remove(seek + 1);
+    args.remove(seek);
+    let input = input - 2;
+    args.insert(input + 2, value);
+    args.insert(input + 2, "-ss".to_string());
+    args
+}
+
 fn duration_matches(requested: f64, actual: f64) -> bool {
     (actual - requested).abs() <= 0.35
 }
@@ -823,7 +858,7 @@ where
     let audio_off = if keep_audio { source_audio_bps(media) } else { 0 };
     let video_bps = exact_video_bitrate_bps(media, audio_off);
     let audio_rates = exact_audio_bitrates(media);
-    let args = exact_edit_args(
+    let mut args = exact_edit_args(
         input,
         output,
         video_bps,
@@ -832,6 +867,9 @@ where
         media.frame_rate,
         &audio_rates,
     );
+    if !seeks_by_index(media) {
+        args = seek_after_input(args);
+    }
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }
 
@@ -919,6 +957,7 @@ async fn encode_to<F>(
     trim: Option<&TrimRange>,
     audio_tracks: usize,
     source_fps: Option<f64>,
+    seek_on_input: bool,
     cancel: Arc<AtomicBool>,
     on_progress: &F,
 ) -> Result<(), AppError>
@@ -929,7 +968,10 @@ where
         let _ = std::fs::remove_file(output);
     }
 
-    let args = encode_args(input, output, settings, plan, trim, audio_tracks, source_fps);
+    let mut args = encode_args(input, output, settings, plan, trim, audio_tracks, source_fps);
+    if !seek_on_input {
+        args = seek_after_input(args);
+    }
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }
 
@@ -1317,6 +1359,30 @@ mod tests {
             audio_codecs: vec!["aac".to_string()],
             container: Some("mov,mp4,m4a,3gp,3g2,mj2".to_string()),
         }
+    }
+
+    #[test]
+    fn output_seek_for_containers_without_an_index() {
+        let trim = TrimRange { start_seconds: 1.5, end_seconds: 3.0 };
+        let args = exact_edit_args(Path::new("in.ts"), Path::new("out.mp4"), 1_000_000, Some(&trim), false, Some(25.0), &[128_000]);
+        assert_eq!(&args[..5], ["-y", "-ss", "1.500", "-i", "in.ts"]);
+        let moved = seek_after_input(args);
+        assert_eq!(&moved[..7], ["-y", "-i", "in.ts", "-ss", "1.500", "-t", "1.500"]);
+        assert_eq!(moved.iter().filter(|a| *a == "-ss").count(), 1);
+        // Nothing to move without a seek.
+        let plain = exact_edit_args(Path::new("in.ts"), Path::new("out.mp4"), 1_000_000, None, false, Some(25.0), &[128_000]);
+        assert_eq!(seek_after_input(plain.clone()), plain);
+
+        let mut m = media(Some(25.0), Some("yuv420p"));
+        assert!(seeks_by_index(&m));
+        for name in ["mpegts", "mpeg", "ogg"] {
+            m.container = Some(name.to_string());
+            assert!(!seeks_by_index(&m), "{name}");
+        }
+        m.container = Some("matroska,webm".to_string());
+        assert!(seeks_by_index(&m));
+        m.container = None;
+        assert!(!seeks_by_index(&m));
     }
 
     #[test]
