@@ -1038,32 +1038,25 @@ async fn avi_cuts_from_the_start() {
 async fn undecodable_streams_get_a_plain_error() {
     let test = "undecodable_streams_get_a_plain_error";
     let Some(env) = setup(test) else { return };
-    // 24-bit big-endian PCM, as some cameras write; the bundled build has no
-    // decoder for it.
-    let pcm = env.make_format(
-        "pcm24.mov",
+    // WavPack audio and MagicYUV video: real formats the bundled build
+    // leaves out.
+    let wavpack = env.make_format(
+        "wavpack.mkv",
         &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "3M"],
-        Some(&["-c:a", "pcm_s24be"]),
+        Some(&["-c:a", "wavpack"]),
     );
-    let err = job_error(&pcm, &CompressionSettings::with_target_bytes(256 * 1024), JobKind::Squeeze).await;
-    assert!(err.contains("audio (pcm_s24be)") && err.contains("Mute audio"), "{err}");
+    let err = job_error(&wavpack, &CompressionSettings::with_target_bytes(256 * 1024), JobKind::Squeeze).await;
+    assert!(err.contains("audio (wavpack)") && err.contains("Mute audio"), "{err}");
     // Muting drops the stream, so the video still goes through.
-    let (result, out) = squeeze(&pcm, &muted(50)).await;
+    let (result, out) = squeeze(&wavpack, &muted(50)).await;
     assert!(!result.skipped);
     assert_eq!(out.audio_track_count, 0);
 
-    let av1 = ["libsvtav1", "libaom-av1"].into_iter().find(|e| env.has_encoder(e));
-    let Some(av1) = av1 else {
-        eprintln!("skipping the AV1 half of {test}: system ffmpeg has no AV1 encoder");
-        return;
-    };
-    let mut opts = vec!["-c:v", av1, "-b:v", "1M"];
-    opts.extend(if av1 == "libsvtav1" { ["-preset", "12"] } else { ["-cpu-used", "8"] });
-    let src = env.make_format("av1.mp4", &opts, Some(&["-c:a", "aac"]));
-    let err = job_error(&src, &muted(50), JobKind::Squeeze).await;
-    assert!(err.contains("video (av1)"), "{err}");
-    let err = job_error(&src, &muted(50), JobKind::Trim).await;
-    assert!(err.contains("video (av1)"), "{err}");
+    let magicyuv = env.make_format("magicyuv.avi", &["-c:v", "magicyuv"], None);
+    let err = job_error(&magicyuv, &muted(50), JobKind::Squeeze).await;
+    assert!(err.contains("video (magicyuv)"), "{err}");
+    let err = job_error(&magicyuv, &muted(50), JobKind::Trim).await;
+    assert!(err.contains("video (magicyuv)"), "{err}");
 }
 
 #[tokio::test]
@@ -1086,4 +1079,203 @@ async fn phone_3gp_squeezes_and_trims() {
     let t = probe(&trimmed.output_path).await;
     assert_eq!(t.audio_codec.as_deref(), Some("aac"));
     assert!((t.duration_seconds - 2.0).abs() <= 0.35, "duration {}", t.duration_seconds);
+}
+
+// Formats the sidecar gained with dav1d, zlib and the extra demuxers and
+// decoders in scripts/ffmpeg/configure-flags.sh.
+
+impl Env {
+    /// Runs the system ffmpeg with `args` and writes `name` in the test dir.
+    fn make_with(&self, name: &str, args: &[&str]) -> PathBuf {
+        let path = self.dir.join(name);
+        let mut all: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        all.push(path.display().to_string());
+        assert!(self.system(&all), "couldn't generate {name}");
+        path
+    }
+
+    /// Frames the system ffmpeg's idet filter reads as interlaced.
+    fn interlaced_frames(&self, path: &Path) -> u64 {
+        let out = Command::new(&self.system_ffmpeg)
+            .args(["-hide_banner", "-i"])
+            .arg(path)
+            .args(["-vf", "idet", "-an", "-f", "null", "-"])
+            .output()
+            .expect("run idet");
+        let log = String::from_utf8_lossy(&out.stderr);
+        // Some ffmpeg builds print an empty summary first: the last one counts.
+        let line = log
+            .lines()
+            .filter(|l| l.contains("Multi frame detection"))
+            .last()
+            .unwrap_or_else(|| panic!("no idet summary: {log}"));
+        let count = |key: &str| -> u64 {
+            line.split(key)
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        count("TFF:") + count("BFF:")
+    }
+}
+
+/// 4 s with tone, the same for every container test below.
+const TESTSRC: [&str; 8] = ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=4", "-f", "lavfi", "-i", "sine=f=440:d=4:sample_rate=48000"];
+
+/// Half the source's size, so the squeeze can't be skipped.
+fn half_of(src: &Path) -> CompressionSettings {
+    CompressionSettings::with_target_bytes(std::fs::metadata(src).expect("src").len() / 2)
+}
+
+/// Squeezes (returning the output) and trims `src`, checking both are H.264.
+async fn squeezes_and_trims(src: &Path, duration: f64) -> Media {
+    let (result, out) = squeeze(src, &half_of(src)).await;
+    assert!(!result.skipped);
+    assert_eq!(out.video_codec.as_deref(), Some("h264"));
+    assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+    assert_duration(&out, duration);
+
+    let trimmed = run(src, &settings(50), JobKind::Trim, OutputMode::CopyBeside, Some(TrimRange {
+        start_seconds: 1.0,
+        end_seconds: 3.0,
+    }))
+    .await;
+    let t = probe(&trimmed.output_path).await;
+    assert_eq!(t.video_codec.as_deref(), Some("h264"));
+    assert!((t.duration_seconds - 2.0).abs() <= 0.2, "trim duration {}", t.duration_seconds);
+    out
+}
+
+#[tokio::test]
+async fn av1_decodes_with_dav1d() {
+    let test = "av1_decodes_with_dav1d";
+    let Some(env) = setup(test) else { return };
+    let Some(av1) = ["libsvtav1", "libaom-av1"].into_iter().find(|e| env.has_encoder(e)) else {
+        skip(&format!("skipping {test}: system ffmpeg has no AV1 encoder"));
+        return;
+    };
+    let mut opts = vec!["-c:v", av1, "-b:v", "1M"];
+    opts.extend(if av1 == "libsvtav1" { ["-preset", "12"] } else { ["-cpu-used", "8"] });
+    for name in ["av1.mp4", "av1.mkv"] {
+        let src = env.make_format(name, &opts, Some(&["-c:a", "libopus"]));
+        let out = squeezes_and_trims(&src, 4.0).await;
+        assert_eq!(out.audio_codec.as_deref(), Some("aac"), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn camera_pcm_and_phone_amr_audio_decode() {
+    let test = "camera_pcm_and_phone_amr_audio_decode";
+    let Some(env) = setup(test) else { return };
+    let video = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "3M"];
+    let mut sources = vec![
+        env.make_format("pcm24.mov", &video, Some(&["-c:a", "pcm_s24be"])),
+        env.make_format("alaw.mov", &video, Some(&["-c:a", "pcm_alaw", "-ar", "8000", "-ac", "1"])),
+        env.make_format("ima.mov", &video, Some(&["-c:a", "adpcm_ima_qt"])),
+    ];
+    if env.has_encoders(test, &["libopencore_amrnb"]) {
+        sources.push(env.make_format(
+            "amr.3gp",
+            &video,
+            Some(&["-c:a", "libopencore_amrnb", "-ar", "8000", "-ac", "1", "-b:a", "12.2k"]),
+        ));
+    }
+    for src in sources {
+        let (_, out) = squeeze(&src, &half_of(&src)).await;
+        assert_eq!(out.audio_codec.as_deref(), Some("aac"), "{}", src.display());
+        assert_duration(&out, 4.0);
+    }
+}
+
+#[tokio::test]
+async fn interlaced_mts_is_deinterlaced() {
+    let test = "interlaced_mts_is_deinterlaced";
+    let Some(env) = setup(test) else { return };
+    // 1080i50 like an AVCHD camcorder: fields from a moving 50p source, H.264
+    // coded interlaced, AC-3 audio in MPEG-TS (which starts at about 1.4 s).
+    let src = env.make_with("00001.MTS", &[
+        "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=50:d=4",
+        "-f", "lavfi", "-i", "sine=f=440:d=4:sample_rate=48000",
+        "-vf", "tinterlace=mode=interleave_top,setfield=tff",
+        "-c:v", "libx264", "-flags", "+ildct+ilme", "-x264-params", "tff=1",
+        "-pix_fmt", "yuv420p", "-b:v", "8M", "-c:a", "ac3", "-shortest", "-f", "mpegts",
+    ]);
+    assert!(env.interlaced_frames(&src) > 50, "source should read as interlaced");
+
+    let (result, out) = squeeze(&src, &settings(3)).await;
+    assert!(!result.skipped);
+    assert_eq!(out.video_codec.as_deref(), Some("h264"));
+    assert_eq!(out.audio_codec.as_deref(), Some("aac"));
+    assert!((fps(&out) - 25.0).abs() < 0.1, "fps {}", fps(&out));
+    assert_duration(&out, 4.0);
+    let combed = env.interlaced_frames(Path::new(&result.output_path));
+    assert!(combed <= 5, "{combed} frames still look interlaced");
+
+    // One keyframe, at the start: a cut later in an MPEG-TS has to decode
+    // its way there, since the container has no index to seek by.
+    squeezes_and_trims(&src, 4.0).await;
+    let cut = run(&src, &settings(3), JobKind::Squeeze, OutputMode::CopyBeside, Some(TrimRange {
+        start_seconds: 1.5,
+        end_seconds: 3.5,
+    }))
+    .await;
+    let c = probe(&cut.output_path).await;
+    assert_eq!(c.video_codec.as_deref(), Some("h264"), "squeeze with a cut lost the video");
+    assert_duration(&c, 2.0);
+}
+
+#[tokio::test]
+async fn mpeg_program_and_transport_streams() {
+    let test = "mpeg_program_and_transport_streams";
+    let Some(env) = setup(test) else { return };
+    let mpg = ["-c:v", "mpeg2video", "-b:v", "4M", "-c:a", "mp2", "-shortest"];
+    let mut args: Vec<&str> = TESTSRC.to_vec();
+    args.extend(mpg);
+    for name in ["dvd.mpg", "VTS_01_1.VOB", "broadcast.ts", "camera.m2ts"] {
+        let mut a = args.clone();
+        if name.ends_with("ts") {
+            a.extend(["-f", "mpegts"]);
+        } else {
+            a.extend(["-f", "dvd"]);
+        }
+        let src = env.make_with(name, &a);
+        squeezes_and_trims(&src, 4.0).await;
+    }
+}
+
+#[tokio::test]
+async fn ogv_dv_and_old_avi_codecs() {
+    let test = "ogv_dv_and_old_avi_codecs";
+    let Some(env) = setup(test) else { return };
+    let mut sources = Vec::new();
+    if env.has_encoders(test, &["libtheora", "libvorbis"]) {
+        sources.push(env.make_format("clip.ogv", &["-c:v", "libtheora", "-q:v", "6"], Some(&["-c:a", "libvorbis"])));
+    }
+    // DV only takes its own frame sizes and rates.
+    sources.push(env.make_with("tape.dv", &[
+        "-f", "lavfi", "-i", "testsrc2=s=720x576:r=25:d=4",
+        "-f", "lavfi", "-i", "sine=f=440:d=4:sample_rate=48000",
+        "-c:v", "dvvideo", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ac", "2", "-shortest",
+    ]));
+    sources.push(env.make_format("divx3.avi", &["-c:v", "msmpeg4", "-b:v", "3M"], Some(&["-c:a", "mp2"])));
+    sources.push(env.make_format("screen.mov", &["-c:v", "png"], Some(&["-c:a", "aac"])));
+    sources.push(env.make_format("animation.mov", &["-c:v", "qtrle"], Some(&["-c:a", "aac"])));
+    for src in sources {
+        squeezes_and_trims(&src, 4.0).await;
+    }
+}
+
+#[tokio::test]
+async fn bundled_ffmpeg_can_decode_check_a_file() {
+    let Some(env) = setup("bundled_ffmpeg_can_decode_check_a_file") else { return };
+    let src = env.make_format("check.mp4", &["-c:v", "libx264", "-pix_fmt", "yuv420p"], Some(&["-c:a", "aac"]));
+    // A full decode with no output: needs the wrapped_avframe encoder.
+    let out = Command::new(binaries::find("ffmpeg").expect("bundled ffmpeg"))
+        .args(["-hide_banner", "-v", "error", "-xerror", "-i"])
+        .arg(&src)
+        .args(["-f", "null", "-"])
+        .output()
+        .expect("run bundled ffmpeg");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
