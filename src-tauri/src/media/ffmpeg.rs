@@ -14,7 +14,8 @@ use crate::filesystem::output::{
 };
 use crate::media::binaries;
 use crate::media::bitrate::{
-    audio_track_bitrates, plan_for_source, retry_plan, BitratePlan, SourceInfo,
+    audio_track_bitrates, h264_equivalent_bps, plan_for_source, retry_plan, BitratePlan,
+    SourceInfo,
 };
 use crate::media::ffprobe;
 use crate::models::{
@@ -123,6 +124,7 @@ where
     let source = SourceInfo {
         video_bitrate_bps: media.video_bitrate_bps,
         has_audio: Some(media.audio_track_count > 0),
+        video_codec: media.video_codec.as_deref(),
     };
     let plan = plan_for_source(encode_duration, settings, source)?;
     let temp = temp_path(path);
@@ -615,6 +617,15 @@ fn source_video_bitrate_bps(size_bytes: u64, duration_seconds: f64, keep_audio: 
     video.clamp(200_000.0, 80_000_000.0).round() as u64
 }
 
+/// Video bitrate for an exact cut: the probed source rate (the file estimate
+/// when ffprobe had none), scaled by codec the same way the squeeze cap is.
+fn exact_video_bitrate_bps(media: &Media, keep_audio: bool) -> u64 {
+    let source_bps = media.video_bitrate_bps.unwrap_or_else(|| {
+        source_video_bitrate_bps(media.size_bytes, media.duration_seconds, keep_audio)
+    });
+    h264_equivalent_bps(source_bps, media.video_codec.as_deref()).clamp(200_000, 80_000_000)
+}
+
 async fn copy_edit_to<F>(
     input: &Path,
     output: &Path,
@@ -685,7 +696,7 @@ where
     F: Fn(f64, f64, f64) + Send + Sync,
 {
     let keep_audio = !mute && media.audio_track_count > 0;
-    let video_bps = source_video_bitrate_bps(media.size_bytes, media.duration_seconds, keep_audio);
+    let video_bps = exact_video_bitrate_bps(media, keep_audio);
     let args = exact_edit_args(input, output, video_bps, trim, mute, media.frame_rate);
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }
@@ -1283,5 +1294,32 @@ mod tests {
         assert!((muted as i64 - 8_000_000).abs() < 2);
         let with_audio = source_video_bitrate_bps(4_000_000, 4.0, true);
         assert!((with_audio as i64 - 7_840_000).abs() < 2);
+    }
+
+    #[test]
+    fn exact_cut_sizes_video_like_the_squeeze_cap() {
+        // Probed rate wins over the file average (10 MB over 10 s, 8 Mbps).
+        let mut m = media(Some(30.0), Some("yuv420p"));
+        m.video_bitrate_bps = Some(5_000_000);
+        assert_eq!(exact_video_bitrate_bps(&m, true), 5_000_000);
+        // HEVC gets the same 1.5x as the squeeze path.
+        m.video_codec = Some("hevc".to_string());
+        assert_eq!(exact_video_bitrate_bps(&m, true), 7_500_000);
+        let args = exact_edit_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            exact_video_bitrate_bps(&m, true),
+            None,
+            false,
+            Some(30.0),
+        );
+        assert_eq!(arg_after(&args, "-b:v"), Some("7500000"));
+        // Without a probed rate, fall back to the file estimate.
+        m.video_bitrate_bps = None;
+        m.video_codec = Some("h264".to_string());
+        assert_eq!(
+            exact_video_bitrate_bps(&m, true),
+            source_video_bitrate_bps(m.size_bytes, m.duration_seconds, true)
+        );
     }
 }
