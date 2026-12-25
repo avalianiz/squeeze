@@ -600,6 +600,15 @@ fn fps_filter(max_fps: Option<u32>, source_fps: Option<f64>) -> Option<String> {
     }
 }
 
+/// Where to seek for a cut, or None when it starts at the beginning. AVI and
+/// FLV files can't seek to 0 ("could not seek to position 0.000") and the
+/// output then starts and ends in the wrong place, so a cut from 0 just reads
+/// from the start.
+fn seek_start(trim: Option<&TrimRange>) -> Option<f64> {
+    trim.map(|range| range.start_seconds)
+        .filter(|start| *start > 0.0005)
+}
+
 fn duration_matches(requested: f64, actual: f64) -> bool {
     (actual - requested).abs() <= 0.35
 }
@@ -634,9 +643,9 @@ where
 fn copy_edit_args(input: &Path, output: &Path, trim: Option<&TrimRange>, mute: bool) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
 
-    if let Some(range) = trim {
+    if let Some(start) = seek_start(trim) {
         args.push("-ss".to_string());
-        args.push(format!("{:.3}", range.start_seconds));
+        args.push(format!("{start:.3}"));
     }
 
     args.extend([
@@ -699,10 +708,10 @@ fn exact_edit_args(
     source_fps: Option<f64>,
 ) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
-    if let Some(range) = trim {
+    if let Some(start) = seek_start(trim) {
         // Input seek plus a decode is frame-accurate, unlike a stream copy.
         args.push("-ss".to_string());
-        args.push(format!("{:.3}", range.start_seconds));
+        args.push(format!("{start:.3}"));
     }
     args.extend([
         "-i".to_string(),
@@ -799,9 +808,9 @@ fn encode_args(
 
     // Seeking on the input skips straight to the cut instead of decoding from
     // the start. While transcoding it is still frame accurate.
-    if let Some(range) = trim {
+    if let Some(start) = seek_start(trim) {
         args.push("-ss".to_string());
-        args.push(format!("{:.3}", range.start_seconds));
+        args.push(format!("{start:.3}"));
     }
 
     args.extend(["-i".to_string(), input.display().to_string()]);
@@ -1247,10 +1256,47 @@ mod tests {
             Some(&trim(0.0, 3.0)),
             true,
         );
-        assert!(pos(&args, "-ss") < pos(&args, "-i"));
+        // A cut from 0 doesn't seek at all.
+        assert!(!args.iter().any(|a| a == "-ss"));
         assert!(pos(&args, "-t") > pos(&args, "-i"));
         assert_eq!(arg_after(&args, "-c"), Some("copy"));
         assert!(args.iter().any(|a| a == "-an"));
+
+        let args = copy_edit_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            Some(&trim(1.5, 3.0)),
+            true,
+        );
+        assert_eq!(arg_after(&args, "-ss"), Some("1.500"));
+        assert!(pos(&args, "-ss") < pos(&args, "-i"));
+    }
+
+    #[test]
+    fn cuts_from_zero_skip_the_seek() {
+        let settings = CompressionSettings::default_target();
+        let from_zero = trim(0.0, 2.0);
+        let encode = encode_args(
+            Path::new("in.avi"),
+            Path::new("out.mp4"),
+            &settings,
+            &plan(2_000_000, 128_000),
+            Some(&from_zero),
+            1,
+            Some(30.0),
+        );
+        assert!(!encode.iter().any(|a| a == "-ss"));
+        assert_eq!(arg_after(&encode, "-t"), Some("2.000"));
+        let exact = exact_edit_args(
+            Path::new("in.avi"),
+            Path::new("out.mp4"),
+            3_000_000,
+            Some(&from_zero),
+            false,
+            Some(30.0),
+        );
+        assert!(!exact.iter().any(|a| a == "-ss"));
+        assert_eq!(arg_after(&exact, "-t"), Some("2.000"));
     }
 
     #[test]
