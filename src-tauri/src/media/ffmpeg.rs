@@ -415,7 +415,7 @@ fn finalize_replace(
     // Left over from a crash that recovery couldn't settle safely.
     if backup.exists() {
         let _ = std::fs::remove_file(temp);
-        return Err(AppError::OutputAlreadyExists(backup.display().to_string()));
+        return Err(AppError::LeftoverBackup(backup.display().to_string()));
     }
 
     if same_path(
@@ -1237,6 +1237,28 @@ mod tests {
         assert_eq!(recovery_action(true, true, false), Recovery::Keep);
         // The final went elsewhere, so whatever is at the path isn't ours.
         assert_eq!(recovery_action(true, false, false), Recovery::Keep);
+    }
+
+    #[test]
+    fn replace_refuses_a_leftover_backup() {
+        let dir = std::env::temp_dir().join(format!("squeeze-leftover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("clip.mp4");
+        let temp = temp_path(&original);
+        let backup = backup_path(&original);
+        std::fs::write(&original, b"original").unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        std::fs::write(&backup, b"older original").unwrap();
+
+        let result = finalize_replace(&original, &temp, None);
+        let leftover = matches!(&result, Err(AppError::LeftoverBackup(p)) if p == &backup.display().to_string());
+        let original_kept = std::fs::read(&original).ok();
+        let backup_kept = std::fs::read(&backup).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(leftover, "{result:?}");
+        assert_eq!(original_kept.as_deref(), Some(&b"original"[..]));
+        assert_eq!(backup_kept.as_deref(), Some(&b"older original"[..]));
     }
 
     #[test]

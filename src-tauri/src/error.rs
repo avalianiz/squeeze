@@ -12,6 +12,9 @@ pub enum AppError {
     PickerFailed(String),
     InputNotFound(String),
     OutputAlreadyExists(String),
+    /// A .squeeze-backup.* from an earlier replace that was interrupted, kept
+    /// because recovery couldn't prove the file that replaced it is valid.
+    LeftoverBackup(String),
     InvalidVideo(String),
     TargetBitrateTooLow,
     Cancelled,
@@ -46,6 +49,11 @@ impl std::fmt::Display for AppError {
             AppError::OutputAlreadyExists(path) => {
                 write!(f, "output already exists: {path}")
             }
+            AppError::LeftoverBackup(path) => write!(
+                f,
+                "an earlier replace was interrupted, so Squeeze kept a backup of the original at {path}. \
+                 Check that it plays, then delete or rename it and try again."
+            ),
             AppError::InvalidVideo(message) => {
                 write!(f, "that doesn't look like a video: {message}")
             }
@@ -67,5 +75,20 @@ impl Serialize for AppError {
         S: serde::Serializer,
     {
         serializer.serialize_str(&self.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leftover_backup_says_what_to_do() {
+        let path = r"C:\vids\clip.squeeze-backup.mp4";
+        let message = AppError::LeftoverBackup(path.to_string()).to_string();
+        assert!(message.contains(path), "{message}");
+        assert!(message.contains("interrupted"), "{message}");
+        assert!(message.contains("delete or rename it"), "{message}");
+        assert!(!message.contains("already exists"), "{message}");
     }
 }
