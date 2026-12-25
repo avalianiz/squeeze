@@ -886,10 +886,10 @@ fn exact_edit_args(
         "passthrough".to_string(),
     ]);
 
-    if let Some(fps) = fps_filter(None, source_fps) {
-        args.push("-vf".to_string());
-        args.push(fps);
-    }
+    let mut filters = vec![DEINTERLACE_FILTER.to_string()];
+    filters.extend(fps_filter(None, source_fps));
+    args.push("-vf".to_string());
+    args.push(filters.join(","));
 
     if !mute {
         args.extend(["-c:a".to_string(), "aac".to_string()]);
@@ -1013,19 +1013,23 @@ fn encode_args(
         "pipe:1".to_string(),
     ]);
 
-    let filters = video_filters(settings, source_fps);
-    if !filters.is_empty() {
-        args.push("-vf".to_string());
-        args.push(filters.join(","));
-    }
+    args.push("-vf".to_string());
+    args.push(video_filters(settings, source_fps).join(","));
 
     args.push(output.display().to_string());
 
     args
 }
 
+/// Deinterlaces only the frames the decoder marks interlaced (camcorder
+/// .mts, DV, DVD and broadcast captures) and passes progressive frames
+/// through untouched, so it is safe on every input. One frame out per frame
+/// in keeps the frame rate.
+const DEINTERLACE_FILTER: &str = "bwdif=mode=send_frame:deint=interlaced";
+
 fn video_filters(settings: &CompressionSettings, source_fps: Option<f64>) -> Vec<String> {
-    let mut filters: Vec<String> = Vec::new();
+    // Before scaling: deinterlacing needs the original field lines.
+    let mut filters: Vec<String> = vec![DEINTERLACE_FILTER.to_string()];
     if let (Some(w), Some(h)) = (settings.max_width, settings.max_height) {
         // The cap is a long side and a short side, so a portrait 1080x1920 at
         // 720p becomes 720x1280 instead of 406x720.
@@ -1349,7 +1353,10 @@ mod tests {
             Some(120.0),
         );
         assert_eq!(arg_after(&args, "-pix_fmt"), Some("yuv420p"));
-        assert_eq!(arg_after(&args, "-vf"), Some("fps='min(source_fps,60)'"));
+        assert_eq!(
+            arg_after(&args, "-vf"),
+            Some("bwdif=mode=send_frame:deint=interlaced,fps='min(source_fps,60)'")
+        );
     }
 
     #[test]
@@ -1363,7 +1370,10 @@ mod tests {
             Some(120.0),
             &[],
         );
-        assert_eq!(arg_after(&args, "-vf"), Some("fps='min(source_fps,60)'"));
+        assert_eq!(
+            arg_after(&args, "-vf"),
+            Some("bwdif=mode=send_frame:deint=interlaced,fps='min(source_fps,60)'")
+        );
     }
 
     #[test]
@@ -1385,12 +1395,12 @@ mod tests {
         let filters = video_filters(&settings, Some(30.0));
         assert_eq!(
             filters,
-            ["scale=w='if(gt(ih,iw),min(720,iw),min(1280,iw))':h='if(gt(ih,iw),min(1280,ih),min(720,ih))':force_original_aspect_ratio=decrease:force_divisible_by=2"]
+            [DEINTERLACE_FILTER, "scale=w='if(gt(ih,iw),min(720,iw),min(1280,iw))':h='if(gt(ih,iw),min(1280,ih),min(720,ih))':force_original_aspect_ratio=decrease:force_divisible_by=2"]
         );
         settings.max_width = Some(1920);
         settings.max_height = Some(1080);
         let filters = video_filters(&settings, Some(30.0));
-        assert!(filters[0].starts_with("scale=w='if(gt(ih,iw),min(1080,iw),min(1920,iw))'"));
+        assert!(filters[1].starts_with("scale=w='if(gt(ih,iw),min(1080,iw),min(1920,iw))'"));
     }
 
     #[test]
