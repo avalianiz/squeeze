@@ -6,6 +6,8 @@
 //! placeholder sidecars don't break anything.
 //!
 //! Set SQUEEZE_TEST_FFMPEG to pick a system ffmpeg other than the one on PATH.
+//! Set SQUEEZE_REQUIRE_MEDIA_TESTS=1 to make every skip a failure instead, as
+//! the CI job that has real sidecars does.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,6 +58,18 @@ fn find_system_ffmpeg() -> Option<PathBuf> {
         .find(|candidate| has_lavfi(candidate))
 }
 
+/// Prints why a test is skipped, or fails it when SQUEEZE_REQUIRE_MEDIA_TESTS
+/// says the media tests must run.
+fn skip(message: &str) {
+    let required = std::env::var("SQUEEZE_REQUIRE_MEDIA_TESTS")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
+    if required {
+        panic!("SQUEEZE_REQUIRE_MEDIA_TESTS is set, so not {message}");
+    }
+    eprintln!("{message}");
+}
+
 /// None (after printing why) when the test can't run here.
 fn setup(test: &str) -> Option<Env> {
     let bundled_ok = ["ffmpeg", "ffprobe"].iter().all(|tool| {
@@ -65,16 +79,16 @@ fn setup(test: &str) -> Option<Env> {
             .unwrap_or(false)
     });
     if !bundled_ok {
-        eprintln!(
+        skip(&format!(
             "skipping {test}: bundled ffmpeg/ffprobe missing or a placeholder (run npm run setup:ffmpeg)"
-        );
+        ));
         return None;
     }
 
     let Some(system_ffmpeg) = find_system_ffmpeg() else {
-        eprintln!(
+        skip(&format!(
             "skipping {test}: no system ffmpeg with lavfi found on PATH (install ffmpeg or set SQUEEZE_TEST_FFMPEG)"
-        );
+        ));
         return None;
     };
 
@@ -306,7 +320,7 @@ async fn keeps_30_fps_under_a_60_cap() {
 async fn ten_bit_hevc_becomes_8bit_h264() {
     let Some(env) = setup("ten_bit_hevc_becomes_8bit_h264") else { return };
     if !env.has_encoder("libx265") {
-        eprintln!("skipping ten_bit_hevc_becomes_8bit_h264: system ffmpeg has no libx265");
+        skip("skipping ten_bit_hevc_becomes_8bit_h264: system ffmpeg has no libx265");
         return;
     }
     let src = env.make(Clip {

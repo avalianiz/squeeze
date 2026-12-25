@@ -44,3 +44,67 @@ jobs:
           mkdir -p src-tauri/binaries
           touch src-tauri/binaries/{ffmpeg,ffprobe}-x86_64-pc-windows-msvc.exe
           cargo test --locked --lib --manifest-path src-tauri/Cargo.toml
+
+  media:
+    # Runs the encode pipeline tests against the real bundled ffmpeg. The
+    # check job above only has empty placeholder sidecars, so these skip there.
+    name: media pipeline tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Any skip (missing sidecar, no system ffmpeg, no libx265) fails the job.
+      SQUEEZE_REQUIRE_MEDIA_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: npm ci
+
+      # Tauri embeds the built frontend, so it has to exist to compile.
+      - name: Build frontend
+        run: npm run build
+
+      - name: Download FFmpeg sidecars
+        run: |
+          set -euo pipefail
+          TAG="$(gh release list --limit 30 --json tagName \
+            --jq '[.[] | select(.tagName|startswith("ffmpeg-sidecars")) | .tagName][0]')"
+          if [[ -z "$TAG" || "$TAG" == "null" ]]; then
+            echo "No ffmpeg-sidecars release found. Run Build FFmpeg sidecars first." >&2
+            exit 1
+          fi
+          echo "Using FFmpeg sidecars from $TAG"
+          ASSET="squeeze-ffmpeg-x86_64-pc-windows-msvc.zip"
+          gh release download "$TAG" -p "$ASSET" -D "$RUNNER_TEMP/ffmpeg-dl"
+          mkdir -p src-tauri/binaries
+          unzip -o "$RUNNER_TEMP/ffmpeg-dl/$ASSET" -d src-tauri/binaries
+          ls -lh src-tauri/binaries/
+          src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe -hide_banner -version | sed -n 1p
+          src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe -hide_banner -version | sed -n 1p
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # A full ffmpeg (lavfi, libx265) to generate the test clips. The tests
+      # process them with the bundled one.
+      - name: Install system ffmpeg
+        run: |
+          set -euo pipefail
+          choco install ffmpeg -y --no-progress
+          FFMPEG="/c/ProgramData/chocolatey/bin/ffmpeg.exe"
+          "$FFMPEG" -hide_banner -version | sed -n 1p
+          "$FFMPEG" -hide_banner -v error -f lavfi -i nullsrc=d=0.1 -f null -
+          "$FFMPEG" -hide_banner -encoders > "$RUNNER_TEMP/encoders.txt"
+          grep -q libx265 "$RUNNER_TEMP/encoders.txt"
+          echo "SQUEEZE_TEST_FFMPEG=$(cygpath -w "$FFMPEG")" >> "$GITHUB_ENV"
+
+      - name: Media pipeline tests
+        run: cargo test --locked --test media_pipeline --manifest-path src-tauri/Cargo.toml -- --nocapture
