@@ -76,15 +76,9 @@ jobs:
       - name: Download FFmpeg sidecars
         run: |
           set -euo pipefail
-          TAG="$(gh release list --limit 30 --json tagName \
-            --jq '[.[] | select(.tagName|startswith("ffmpeg-sidecars")) | .tagName][0]')"
-          if [[ -z "$TAG" || "$TAG" == "null" ]]; then
-            echo "No ffmpeg-sidecars release found. Run Build FFmpeg sidecars first." >&2
-            exit 1
-          fi
-          echo "Using FFmpeg sidecars from $TAG"
+          echo "Using FFmpeg sidecars from $(bash scripts/ffmpeg/sidecars.sh tag)"
           ASSET="squeeze-ffmpeg-x86_64-pc-windows-msvc.zip"
-          gh release download "$TAG" -p "$ASSET" -D "$RUNNER_TEMP/ffmpeg-dl"
+          bash scripts/ffmpeg/sidecars.sh download "$ASSET" "$RUNNER_TEMP/ffmpeg-dl"
           mkdir -p src-tauri/binaries
           unzip -o "$RUNNER_TEMP/ffmpeg-dl/$ASSET" -d src-tauri/binaries
           ls -lh src-tauri/binaries/

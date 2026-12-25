@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       ffmpeg_tag:
-        description: "ffmpeg-sidecars release tag (empty = latest ffmpeg-sidecars-*)"
+        description: "ffmpeg-sidecars release tag (empty = the one in scripts/ffmpeg/sidecars.lock)"
         required: false
         default: ""
   push:
@@ -155,12 +155,7 @@ jobs:
           set -euo pipefail
           TAG="${{ github.event.inputs.ffmpeg_tag }}"
           if [[ -z "$TAG" ]]; then
-            TAG="$(gh release list --limit 30 --json tagName,isDraft \
-              --jq '[.[] | select(.tagName|startswith("ffmpeg-sidecars")) | .tagName][0]')"
-          fi
-          if [[ -z "$TAG" || "$TAG" == "null" ]]; then
-            echo "No ffmpeg-sidecars release found. Run Build FFmpeg sidecars first." >&2
-            exit 1
+            TAG="$(bash scripts/ffmpeg/sidecars.sh tag)"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Using FFmpeg sidecars from $TAG"
@@ -176,7 +171,7 @@ jobs:
           TARGET="${{ matrix.target }}"
           EXT="${{ matrix.bundler_ext }}"
           ASSET="squeeze-ffmpeg-${TARGET}.${EXT}"
-          gh release download "$TAG" -p "$ASSET" -D /tmp/ffmpeg-dl
+          bash scripts/ffmpeg/sidecars.sh download "$ASSET" /tmp/ffmpeg-dl "$TAG"
           if [[ "$EXT" == "zip" ]]; then
             unzip -o "/tmp/ffmpeg-dl/$ASSET" -d src-tauri/binaries
           else

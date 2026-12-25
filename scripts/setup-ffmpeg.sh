@@ -7,7 +7,9 @@
 # Usage:
 #   ./scripts/setup-ffmpeg.sh
 #   ./scripts/setup-ffmpeg.sh --build
-#   SQUEEZE_FFMPEG_TAG=ffmpeg-v1.0.0 ./scripts/setup-ffmpeg.sh
+#   SQUEEZE_FFMPEG_TAG=ffmpeg-sidecars-2 ./scripts/setup-ffmpeg.sh
+#
+# Without a tag it uses the release pinned in scripts/ffmpeg/sidecars.lock.
 
 set -euo pipefail
 
@@ -64,44 +66,22 @@ if [[ -f "$FFMPEG_OUT" && -f "$FFPROBE_OUT" && "$FORCE_BUILD" -eq 0 ]]; then
   exit 0
 fi
 
+# Download this host's asset from the release in scripts/ffmpeg/sidecars.lock,
+# or from --tag, and check its sha256 before unpacking it.
 download_from_release() {
-  if [[ -z "$TAG" ]]; then
-    # Latest ffmpeg-sidecars release asset naming: squeeze-ffmpeg-<triple>.tar.gz
-    if ! command -v gh >/dev/null 2>&1; then
-      return 1
-    fi
-    local repo
-    repo="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
-    if [[ -z "$repo" ]]; then
-      return 1
-    fi
-    echo "Downloading latest ffmpeg sidecars for $TRIPLE from $repo ..."
-    local tmp
-    tmp="$(mktemp -d)"
-    if ! gh release download -R "$repo" -p "squeeze-ffmpeg-${TRIPLE}.tar.gz" -D "$tmp" 2>/dev/null; then
-      # Try releases that start with ffmpeg-
-      local latest
-      latest="$(gh release list -R "$repo" --limit 20 | awk '/ffmpeg-sidecars/ {print $1; exit}')"
-      if [[ -z "$latest" ]]; then
-        rm -rf "$tmp"
-        return 1
-      fi
-      gh release download -R "$repo" "$latest" -p "squeeze-ffmpeg-${TRIPLE}.tar.gz" -D "$tmp"
-    fi
-    tar -xzf "$tmp/squeeze-ffmpeg-${TRIPLE}.tar.gz" -C "$BINARIES"
-    rm -rf "$tmp"
-    return 0
-  fi
-
   if ! command -v gh >/dev/null 2>&1; then
-    echo "error: gh CLI required to download tag $TAG" >&2
+    echo "gh CLI not found, cannot download prebuilt sidecars" >&2
     return 1
   fi
+  local asset="squeeze-ffmpeg-${TRIPLE}.tar.gz"
   local tmp
   tmp="$(mktemp -d)"
-  gh release download -R "$(gh repo view --json nameWithOwner -q .nameWithOwner)" "$TAG" \
-    -p "squeeze-ffmpeg-${TRIPLE}.tar.gz" -D "$tmp"
-  tar -xzf "$tmp/squeeze-ffmpeg-${TRIPLE}.tar.gz" -C "$BINARIES"
+  echo "Downloading $asset ..."
+  if ! bash "$ROOT/scripts/ffmpeg/sidecars.sh" download "$asset" "$tmp" $TAG; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  tar -xzf "$tmp/$asset" -C "$BINARIES"
   rm -rf "$tmp"
 }
 
@@ -125,5 +105,5 @@ echo "Installed sidecars:"
 ls -lh "$FFMPEG_OUT" "$FFPROBE_OUT"
 
 if command -v bash >/dev/null 2>&1 && [[ "$TRIPLE" != *windows* || -n "${WSL_DISTRO_NAME:-}" ]]; then
-  bash "$ROOT/scripts/ffmpeg/verify-capabilities.sh" "$FFMPEG_OUT" || true
+  bash "$ROOT/scripts/ffmpeg/verify-capabilities.sh" "$FFMPEG_OUT" "$FFPROBE_OUT" || true
 fi

@@ -4,3 +4,5 @@ scripts/ffmpeg/versions.env text eol=lf
 scripts/ffmpeg/*.sh text eol=lf
 
 src/App.tsx linguist-detectable=false
+scripts/ffmpeg/sidecars.lock text eol=lf
+scripts/ffmpeg/Dockerfile text eol=lf
