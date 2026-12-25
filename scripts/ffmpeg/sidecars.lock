@@ -2,8 +2,8 @@
 # with the sha256 of each asset. Downloads that do not match are rejected.
 # After publishing a new release, point this at it with:
 #   scripts/ffmpeg/lock-sidecars.sh <tag>
-tag ffmpeg-sidecars-1
-a38e42d2ea94201510ede5a3d8f2f4d14dec7102b16d195d53e2ea25b131fa31  squeeze-ffmpeg-aarch64-apple-darwin.tar.gz
-f697350d549b6d8f557cdb8cce9470b790074f5e14da2863bb751181769f15de  squeeze-ffmpeg-x86_64-apple-darwin.tar.gz
-4132e805839df5bec7e45c04c9461300d23893231ddaea0bc2e86f7d4663068c  squeeze-ffmpeg-x86_64-pc-windows-msvc.zip
-42b4926425689f6a23314449314c0ebc59e0ee92d8d78ba5bddd2e341836544f  squeeze-ffmpeg-x86_64-unknown-linux-gnu.tar.gz
+tag ffmpeg-sidecars-8
+bc27b219caa3bc04d991f17ac308d02ffca85eb8622d09227f3c24daf5faf4a6  squeeze-ffmpeg-aarch64-apple-darwin.tar.gz
+19f6755b5aa0c51c8d68a9f72233a22dafc26feca2525052a22351a9c175ba79  squeeze-ffmpeg-x86_64-apple-darwin.tar.gz
+039447f128b174f8702bbeb74e41f886f30fa1c342534b20cb5c2eb229804806  squeeze-ffmpeg-x86_64-pc-windows-msvc.zip
+ca4e3a3ca8f9504fea71bbb54aeb5dc449da366e36469b7eacf568dc80445954  squeeze-ffmpeg-x86_64-unknown-linux-gnu.tar.gz
