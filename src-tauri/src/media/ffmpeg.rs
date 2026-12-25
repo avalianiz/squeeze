@@ -123,6 +123,7 @@ where
     let source = SourceInfo {
         video_bitrate_bps: media.video_bitrate_bps,
         has_audio: Some(media.audio_track_count > 0),
+        video_codec: media.video_codec.as_deref(),
     };
     let plan = plan_for_source(encode_duration, settings, source)?;
     let temp = temp_path(path);

@@ -911,6 +911,7 @@ function App() {
         sourceVideoBitrateBps: media.video_bitrate_bps ?? null,
         sourceHasAudio:
           media.audio_track_count == null ? null : media.audio_track_count > 0,
+        sourceVideoCodec: media.video_codec ?? null,
       })
         .then((plan) => {
           if (!cancelled) {
