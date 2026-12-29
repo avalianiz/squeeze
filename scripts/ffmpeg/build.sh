@@ -99,12 +99,14 @@ check_tag() {
 }
 
 fetch_sources() {
-  check_tag https://github.com/FFmpeg/FFmpeg.git "n${FFMPEG_VERSION}" "$FFMPEG_COMMIT"
   check_tag https://code.videolan.org/videolan/dav1d.git "${DAV1D_VERSION}" "$DAV1D_COMMIT"
   fetch_pinned ffmpeg https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_COMMIT"
   fetch_pinned dav1d https://code.videolan.org/videolan/dav1d.git "$DAV1D_COMMIT"
   check_tag https://github.com/madler/zlib.git "v${ZLIB_VERSION}" "$ZLIB_COMMIT"
   fetch_pinned zlib https://github.com/madler/zlib.git "$ZLIB_COMMIT"
+  check_tag https://github.com/sekrit-twc/zimg.git "release-${ZIMG_VERSION}" "$ZIMG_COMMIT"
+  fetch_pinned zimg https://github.com/sekrit-twc/zimg.git "$ZIMG_COMMIT"
+  git -C zimg submodule update -q --init --depth 1 graphengine
   fetch_pinned x264 https://code.videolan.org/videolan/x264.git "$X264_COMMIT" full
 }
 
@@ -144,6 +146,27 @@ build_dav1d() {
     -Denable_docs=false
   ninja -C "$build_dir" -j "$JOBS"
   ninja -C "$build_dir" install
+}
+
+# Build static zimg into PREFIX. STL_LIBS is the C++ runtime that ffmpeg, a C
+# program, has to link for it. Remaining args go to configure.
+build_zimg() {
+  local prefix="$1" stl_libs="$2"
+  shift 2
+  pushd zimg >/dev/null
+  make distclean >/dev/null 2>&1 || true
+  echo "Configuring zimg..."
+  ./autogen.sh
+  STL_LIBS="$stl_libs" CFLAGS="-O2" CXXFLAGS="-O2" ./configure \
+    --prefix="$prefix" \
+    --libdir="$prefix/lib" \
+    --enable-static \
+    --disable-shared \
+    --with-pic \
+    "$@"
+  make -j"$JOBS"
+  make install
+  popd >/dev/null
 }
 
 require_x264_pc() {
@@ -222,8 +245,8 @@ build_ffmpeg_unix() {
   pushd ffmpeg >/dev/null
   make distclean >/dev/null 2>&1 || true
 
-  # Release builds report this version instead of a commit hash.
-  echo "n${FFMPEG_VERSION}" > VERSION
+  # The last release plus the pinned commit.
+  echo "n${FFMPEG_VERSION}-${FFMPEG_COMMIT:0:12}" > VERSION
 
   echo "Configuring FFmpeg..."
   if ! ./configure \
@@ -303,8 +326,12 @@ case "$TARGET" in
     fetch_sources
     build_zlib "$PREFIX"
     build_dav1d "$PREFIX"
+    # The C++ and gcc runtimes go in statically, users may not have them.
+    build_zimg "$PREFIX" "-l:libstdc++.a"
     build_x264_unix "$PREFIX"
-    build_ffmpeg_unix "$PREFIX" --extra-libs="-lpthread -lm"
+    build_ffmpeg_unix "$PREFIX" \
+      --extra-ldflags="-static-libgcc" \
+      --extra-libs="-lpthread -lm"
     install_sidecars "$PREFIX"
     verify_sidecars
     ;;
@@ -334,6 +361,7 @@ endian = 'little'
 EOF
     build_zlib "$PREFIX" x86_64-w64-mingw32
     build_dav1d "$PREFIX" "$WORK_DIR/mingw64.meson"
+    build_zimg "$PREFIX" "-lstdc++" --host=x86_64-w64-mingw32
     build_x264_unix "$PREFIX" \
       --host=x86_64-w64-mingw32 \
       --cross-prefix=x86_64-w64-mingw32-
@@ -390,6 +418,7 @@ EOF
 
     if [[ "$host_machine" == "$want_arch" ]]; then
       build_dav1d "$PREFIX"
+      build_zimg "$PREFIX" "-lc++"
       build_x264_unix "$PREFIX"
       build_ffmpeg_unix "$PREFIX" --extra-libs="-lpthread -lm"
     else
@@ -412,6 +441,7 @@ EOF
       # so cross builds keep x264's hand-written asm (several times faster).
       export CC="clang -arch ${want_arch}"
       export CXX="clang++ -arch ${want_arch}"
+      build_zimg "$PREFIX" "-lc++" --host="${want_arch}-apple-darwin"
       build_x264_unix "$PREFIX" \
         --host="${want_arch}-apple-darwin" \
         --extra-cflags="-arch ${want_arch}" \

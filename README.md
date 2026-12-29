@@ -106,7 +106,7 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before you op
 
 Squeeze's own code is under the [MIT License](LICENSE).
 
-Installers also include FFmpeg and x264, which are GPL-2.0-or-later, dav1d (BSD-2-Clause) and zlib, which are built into the same FFmpeg binaries, and the Manrope font, which is SIL OFL-1.1. The full list is generated into [`NOTICES.txt`](NOTICES.txt) with `npm run notices`.
+Installers also include FFmpeg and x264, which are GPL-2.0-or-later, dav1d (BSD-2-Clause), zlib and zimg (WTFPL), which are built into the same FFmpeg binaries, and the Manrope font, which is SIL OFL-1.1. The full list is generated into [`NOTICES.txt`](NOTICES.txt) with `npm run notices`.
 
 <div align="center">
 

@@ -50,4 +50,4 @@ Don't push a `v*` tag to try a build. If it builds, it goes out to everyone.
 
 ## License
 
-Your contributions are licensed under the MIT License that covers Squeeze's own code. The bundled FFmpeg and x264 binaries remain under the GPL, with dav1d and zlib under their own licenses. See `LICENSE` and `NOTICES.txt`.
+Your contributions are licensed under the MIT License that covers Squeeze's own code. The bundled FFmpeg and x264 binaries remain under the GPL, with dav1d, zlib and zimg under their own licenses. See `LICENSE` and `NOTICES.txt`.

@@ -5,7 +5,7 @@ FROM ubuntu:22.04
 RUN apt-get update \
   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential nasm pkg-config git ca-certificates \
-    mingw-w64 meson ninja-build file \
+    mingw-w64 meson ninja-build file autoconf automake libtool \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src

@@ -41,6 +41,8 @@ SQUEEZE_FFMPEG_CONFIGURE_FLAGS=(
   --enable-libdav1d
   # png and compressed mov headers need zlib; autodetect is off.
   --enable-zlib
+  # Color conversion for the zscale filter.
+  --enable-libzimg
 
   --enable-protocol=file
   --enable-protocol=pipe
@@ -189,6 +191,10 @@ SQUEEZE_FFMPEG_CONFIGURE_FLAGS=(
   --enable-filter=setparams
   # Deinterlacer for camcorder, DV and DVD sources.
   --enable-filter=bwdif
+  # HDR to SDR.
+  --enable-filter=zscale
+  --enable-filter=tonemap
+  --enable-filter=sidedata
 
   --enable-bsf=aac_adtstoasc
   --enable-bsf=h264_mp4toannexb

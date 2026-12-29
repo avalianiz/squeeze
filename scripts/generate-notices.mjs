@@ -22,6 +22,7 @@ function readVersions() {
   }
   const required = [
     "FFMPEG_VERSION",
+    "FFMPEG_BRANCH",
     "FFMPEG_COMMIT",
     "X264_BRANCH",
     "X264_COMMIT",
@@ -29,6 +30,8 @@ function readVersions() {
     "DAV1D_COMMIT",
     "ZLIB_VERSION",
     "ZLIB_COMMIT",
+    "ZIMG_VERSION",
+    "ZIMG_COMMIT",
   ];
   const missing = required.filter((key) => !values[key]);
   if (missing.length) {
@@ -204,13 +207,14 @@ https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
 
 Corresponding source is scripts/ffmpeg/ in this repository, which pins each
 library below to an exact upstream commit (scripts/ffmpeg/versions.env).
-Rebuild with scripts/ffmpeg/build.sh. dav1d and zlib are linked into the same
-binaries under their own permissive licenses.
+Rebuild with scripts/ffmpeg/build.sh. dav1d, zlib and zimg are linked into the
+same binaries under their own permissive licenses.
 
-FFmpeg ${versions.FFMPEG_VERSION} (tag n${versions.FFMPEG_VERSION}, commit ${versions.FFMPEG_COMMIT}) | GPL-2.0-or-later | https://github.com/FFmpeg/FFmpeg
+FFmpeg ${versions.FFMPEG_VERSION} plus fixes (${versions.FFMPEG_BRANCH} branch, commit ${versions.FFMPEG_COMMIT}) | GPL-2.0-or-later | https://github.com/FFmpeg/FFmpeg
 x264 ${versions.X264_BRANCH} branch (commit ${versions.X264_COMMIT}) | GPL-2.0-or-later | https://code.videolan.org/videolan/x264
 dav1d ${versions.DAV1D_VERSION} (commit ${versions.DAV1D_COMMIT}) | BSD-2-Clause | https://code.videolan.org/videolan/dav1d
 zlib ${versions.ZLIB_VERSION} (commit ${versions.ZLIB_COMMIT}) | Zlib | https://github.com/madler/zlib
+zimg ${versions.ZIMG_VERSION} (commit ${versions.ZIMG_COMMIT}) | WTFPL | https://github.com/sekrit-twc/zimg
 
 dav1d license, reproduced as its binary distribution terms require:
 
