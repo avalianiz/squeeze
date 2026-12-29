@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -130,6 +130,20 @@ where
     check_replace_possible(path, output_mode, output_name)?;
     let temp = temp_path(path);
 
+    let stats = first_pass(
+        path,
+        &temp,
+        settings,
+        &plan,
+        encode_duration,
+        active_trim,
+        &media,
+        cancel.clone(),
+        &|elapsed, total, pct| on_progress(elapsed, total, pct * FIRST_PASS_SHARE),
+    )
+    .await?;
+    let first_share = if stats.is_some() { FIRST_PASS_SHARE } else { 0.0 };
+
     encode_to(
         path,
         &temp,
@@ -137,11 +151,12 @@ where
         &plan,
         encode_duration,
         active_trim,
-        media.audio_track_count,
-        media.frame_rate,
-        seeks_by_index(&media),
+        &media,
+        stats.as_ref(),
         cancel.clone(),
-        &on_progress,
+        &|elapsed, total, pct| {
+            on_progress(elapsed, total, first_share * 100.0 + pct * (1.0 - first_share))
+        },
     )
     .await?;
 
@@ -166,9 +181,8 @@ where
             &retry,
             encode_duration,
             active_trim,
-            media.audio_track_count,
-            media.frame_rate,
-            seeks_by_index(&media),
+            &media,
+            stats.as_ref(),
             cancel.clone(),
             &on_progress,
         )
@@ -955,9 +969,8 @@ async fn encode_to<F>(
     plan: &BitratePlan,
     duration_seconds: f64,
     trim: Option<&TrimRange>,
-    audio_tracks: usize,
-    source_fps: Option<f64>,
-    seek_on_input: bool,
+    media: &Media,
+    stats: Option<&PassStats>,
     cancel: Arc<AtomicBool>,
     on_progress: &F,
 ) -> Result<(), AppError>
@@ -968,11 +981,155 @@ where
         let _ = std::fs::remove_file(output);
     }
 
-    let mut args = encode_args(input, output, settings, plan, trim, audio_tracks, source_fps);
-    if !seek_on_input {
+    let mut args = encode_args(
+        input,
+        output,
+        settings,
+        plan,
+        trim,
+        media.audio_track_count,
+        media.frame_rate,
+    );
+    if !seeks_by_index(media) {
         args = seek_after_input(args);
     }
+    if let Some(stats) = stats {
+        args = second_pass_args(args, plan, stats);
+    }
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
+}
+
+/// How much of the progress bar the first pass gets. x264 runs it with faster
+/// settings, but it still decodes the whole source.
+const FIRST_PASS_SHARE: f64 = 0.35;
+
+/// x264's notes on every frame, written by the first pass and read by the
+/// second. In its own temp folder, removed when this is dropped.
+struct PassStats {
+    dir: PathBuf,
+}
+
+impl PassStats {
+    fn create() -> io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("squeeze-pass-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self { dir })
+    }
+
+    fn log_prefix(&self) -> String {
+        self.dir.join("x264").display().to_string()
+    }
+}
+
+impl Drop for PassStats {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Stats bytes per pixel per frame, measured on a 1080p clip.
+const STATS_BYTES_PER_PIXEL: f64 = 0.0047;
+/// Past this (about an hour of 1080p60) one pass is used instead, so a long
+/// video doesn't fill the system drive.
+const MAX_STATS_BYTES: f64 = 2_000_000_000.0;
+
+fn stats_bytes(media: &Media, settings: &CompressionSettings, duration_seconds: f64) -> f64 {
+    let mut pixels = media.width.unwrap_or(1920) as f64 * media.height.unwrap_or(1080) as f64;
+    if let (Some(w), Some(h)) = (settings.max_width, settings.max_height) {
+        pixels = pixels.min(w as f64 * h as f64);
+    }
+    let cap = settings.max_fps.unwrap_or(DEFAULT_FPS_CAP) as f64;
+    let fps = media.frame_rate.unwrap_or(cap).min(cap);
+    pixels * fps * duration_seconds * STATS_BYTES_PER_PIXEL
+}
+
+/// Reads through the video once, so the real encode knows which parts are hard
+/// and can spend the bits there. None means encode in one pass: the stats would
+/// be too big, or the pass failed. A source that can't be encoded then fails
+/// again in the real encode, which reports why.
+async fn first_pass<F>(
+    input: &Path,
+    output: &Path,
+    settings: &CompressionSettings,
+    plan: &BitratePlan,
+    duration_seconds: f64,
+    trim: Option<&TrimRange>,
+    media: &Media,
+    cancel: Arc<AtomicBool>,
+    on_progress: &F,
+) -> Result<Option<PassStats>, AppError>
+where
+    F: Fn(f64, f64, f64) + Send + Sync,
+{
+    if stats_bytes(media, settings, duration_seconds) > MAX_STATS_BYTES {
+        return Ok(None);
+    }
+    let Ok(stats) = PassStats::create() else {
+        return Ok(None);
+    };
+    let mut args = first_pass_args(input, settings, plan, trim, media.frame_rate, &stats);
+    if !seeks_by_index(media) {
+        args = seek_after_input(args);
+    }
+    match run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await {
+        Ok(()) => Ok(Some(stats)),
+        Err(AppError::Cancelled) => Err(AppError::Cancelled),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The encode without audio or an output file.
+fn first_pass_args(
+    input: &Path,
+    settings: &CompressionSettings,
+    plan: &BitratePlan,
+    trim: Option<&TrimRange>,
+    source_fps: Option<f64>,
+    stats: &PassStats,
+) -> Vec<String> {
+    let mut settings = settings.clone();
+    settings.mute_audio = true;
+    let mut args = encode_args(input, Path::new("-"), &settings, plan, trim, 0, source_fps);
+    // Only the mp4 muxer knows this option.
+    if let Some(at) = args.iter().position(|a| a == "-movflags") {
+        args.drain(at..at + 2);
+    }
+    args = pass_args(args, plan, stats, 1);
+    let end = args.len() - 1;
+    args.splice(end..end, ["-f".to_string(), "null".to_string()]);
+    args
+}
+
+fn second_pass_args(args: Vec<String>, plan: &BitratePlan, stats: &PassStats) -> Vec<String> {
+    pass_args(args, plan, stats, 2)
+}
+
+/// Bursts stay within what H.264 level 4.1 allows, the most that older phones
+/// decode.
+const MAX_BURST_BPS: u32 = 25_000_000;
+
+/// Turns one-pass arguments into one of two passes. With the whole video known
+/// up front the size still lands on target when hard scenes may go to three
+/// times the average.
+fn pass_args(mut args: Vec<String>, plan: &BitratePlan, stats: &PassStats, pass: u8) -> Vec<String> {
+    let average = plan.video_bitrate_bps;
+    let burst = average.saturating_mul(3).min(MAX_BURST_BPS).max(average);
+    for (flag, value) in [("-maxrate", burst), ("-bufsize", burst.saturating_mul(2))] {
+        if let Some(at) = args.iter().position(|a| a == flag) {
+            args[at + 1] = value.to_string();
+        }
+    }
+    let end = args.len() - 1;
+    args.splice(
+        end..end,
+        [
+            "-pass".to_string(),
+            pass.to_string(),
+            "-passlogfile".to_string(),
+            stats.log_prefix(),
+        ],
+    );
+    args
 }
 
 fn encode_args(
@@ -1306,6 +1463,53 @@ mod tests {
         assert_eq!(arg_after(&args, "-b:a:0"), Some("128000"));
         assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
         assert!(!args.iter().any(|a| a == "-an"));
+    }
+
+    #[test]
+    fn two_passes_share_everything_but_the_output() {
+        let stats = PassStats::create().expect("stats dir");
+        let settings = CompressionSettings::default_target();
+        let p = plan(2_000_000, 128_000);
+        let first = first_pass_args(Path::new("in.mp4"), &settings, &p, None, Some(30.0), &stats);
+        let second = second_pass_args(
+            encode_args(Path::new("in.mp4"), Path::new("out.mp4"), &settings, &p, None, 1, Some(30.0)),
+            &p,
+            &stats,
+        );
+        for flag in ["-vf", "-b:v", "-maxrate", "-bufsize", "-pix_fmt", "-fps_mode", "-passlogfile"] {
+            assert_eq!(arg_after(&first, flag), arg_after(&second, flag), "{flag}");
+        }
+        assert_eq!(arg_after(&first, "-pass"), Some("1"));
+        assert_eq!(arg_after(&second, "-pass"), Some("2"));
+        assert_eq!(arg_after(&second, "-maxrate"), Some("6000000"));
+        assert_eq!(arg_after(&second, "-bufsize"), Some("12000000"));
+        assert_eq!(first[first.len() - 3..], ["-f", "null", "-"]);
+        assert!(first.iter().any(|a| a == "-an"));
+        assert!(!first.iter().any(|a| a == "-movflags" || a == "-c:a"));
+        assert_eq!(second.last().map(String::as_str), Some("out.mp4"));
+        assert_eq!(arg_after(&second, "-b:a:0"), Some("128000"));
+
+        let dir = stats.dir.clone();
+        assert!(dir.is_dir());
+        drop(stats);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn bursts_stay_within_what_phones_decode() {
+        let stats = PassStats::create().expect("stats dir");
+        let args = ["-maxrate", "0", "-bufsize", "0", "out.mp4"].map(String::from).to_vec();
+        let at = |bps| arg_after(&pass_args(args.clone(), &plan(bps, 0), &stats, 2), "-maxrate").map(str::to_string);
+        assert_eq!(at(20_000_000).as_deref(), Some("25000000"));
+        assert_eq!(at(40_000_000).as_deref(), Some("40000000"));
+    }
+
+    #[test]
+    fn very_long_videos_use_one_pass() {
+        let m = media(Some(60.0), None);
+        let settings = CompressionSettings::default_target();
+        assert!(stats_bytes(&m, &settings, 600.0) < MAX_STATS_BYTES);
+        assert!(stats_bytes(&m, &settings, 3.0 * 3600.0) > MAX_STATS_BYTES);
     }
 
     #[test]

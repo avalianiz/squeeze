@@ -345,6 +345,31 @@ async fn ten_bit_hevc_becomes_8bit_h264() {
     assert_eq!(t.audio_track_count, 0);
 }
 
+/// An easy scene then a hard one. A single pass can't save bits for the
+/// second and leaves part of the target unused (94.7% used here).
+#[tokio::test]
+async fn uneven_clip_fills_the_target() {
+    let Some(env) = setup("uneven_clip_fills_the_target") else { return };
+    let src = env.dir.join("uneven.mp4");
+    let args = [
+        "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=6",
+        "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=6",
+        "-filter_complex", "[1]noise=alls=12:allf=t[n];[0][n]concat",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-preset", "veryfast",
+    ];
+    let mut args: Vec<String> = args.map(String::from).to_vec();
+    args.push(src.display().to_string());
+    assert!(env.system(&args), "couldn't generate the clip");
+
+    let target = 3 * MB;
+    assert!(std::fs::metadata(&src).expect("src").len() > 2 * target);
+    let (result, _) = squeeze(&src, &settings(3)).await;
+    let used = result.output_size_bytes as f64 / target as f64;
+    println!("uneven clip used {:.1}% of the target", used * 100.0);
+    assert!(!result.retried);
+    assert!(used > 0.96 && used <= 1.0, "used {used} of the target");
+}
+
 #[tokio::test]
 async fn portrait_720p_is_720x1280() {
     let Some(env) = setup("portrait_720p_is_720x1280") else { return };
