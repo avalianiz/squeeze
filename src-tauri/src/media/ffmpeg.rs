@@ -884,6 +884,7 @@ where
     if !seeks_by_index(media) {
         args = seek_after_input(args);
     }
+    args = add_filters(args, &tone_map_filters(media));
     run_ffmpeg(&args, output, duration_seconds, cancel, on_progress).await
 }
 
@@ -993,6 +994,7 @@ where
     if !seeks_by_index(media) {
         args = seek_after_input(args);
     }
+    args = add_filters(args, &tone_map_filters(media));
     if let Some(stats) = stats {
         args = second_pass_args(args, plan, stats);
     }
@@ -1078,7 +1080,8 @@ where
     }
 }
 
-/// The encode without audio or an output file.
+/// The encode without audio or an output file. HDR is not converted here: it
+/// is slow, and the pass finds the same hard parts without it.
 fn first_pass_args(
     input: &Path,
     settings: &CompressionSettings,
@@ -1129,6 +1132,53 @@ fn pass_args(mut args: Vec<String>, plan: &BitratePlan, stats: &PassStats, pass:
             stats.log_prefix(),
         ],
     );
+    args
+}
+
+/// Converts HDR (HLG and PQ, what recent phones record) to normal color. Left
+/// alone, 8-bit H.264 with HDR tags looks washed out in most players. Empty
+/// for everything else.
+fn tone_map_filters(media: &Media) -> Vec<String> {
+    let hdr = matches!(
+        media.color_transfer.as_deref(),
+        Some("arib-std-b67" | "smpte2084")
+    );
+    if !hdr {
+        return Vec::new();
+    }
+    let mut filters = Vec::new();
+    // zscale refuses to guess missing tags. HDR video is BT.2020.
+    if media.color_primaries.is_none() {
+        filters.push("setparams=color_primaries=bt2020".to_string());
+    }
+    if media.color_space.is_none() {
+        filters.push("setparams=colorspace=bt2020nc".to_string());
+    }
+    // Brightness notes for HDR screens would be wrong on the converted video.
+    // White is 203 nits (ITU-R BT.2408), highlights go up to 1000.
+    filters.extend(
+        [
+            "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA",
+            "sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL",
+            "zscale=p=bt709:t=linear:npl=203",
+            "format=gbrpf32le",
+            "tonemap=mobius:desat=0:peak=4.93",
+            "zscale=t=bt709:m=bt709:r=limited",
+            "format=yuv420p",
+        ]
+        .map(String::from),
+    );
+    filters
+}
+
+/// Adds filters after the ones already there, so they run on the scaled video.
+fn add_filters(mut args: Vec<String>, filters: &[String]) -> Vec<String> {
+    if let Some(at) = args.iter().position(|a| a == "-vf") {
+        for filter in filters {
+            args[at + 1].push(',');
+            args[at + 1].push_str(filter);
+        }
+    }
     args
 }
 
@@ -1513,6 +1563,28 @@ mod tests {
     }
 
     #[test]
+    fn only_hdr_is_tone_mapped() {
+        let mut m = media(Some(30.0), Some("yuv420p10le"));
+        assert!(tone_map_filters(&m).is_empty());
+        m.color_transfer = Some("bt709".to_string());
+        assert!(tone_map_filters(&m).is_empty());
+
+        m.color_primaries = Some("bt2020".to_string());
+        m.color_space = Some("bt2020nc".to_string());
+        for transfer in ["arib-std-b67", "smpte2084"] {
+            m.color_transfer = Some(transfer.to_string());
+            let filters = tone_map_filters(&m).join(",");
+            assert!(filters.contains("tonemap="), "{transfer}");
+            assert!(!filters.contains("setparams"), "{transfer}");
+        }
+        m.color_space = None;
+        assert_eq!(tone_map_filters(&m)[0], "setparams=colorspace=bt2020nc");
+
+        let args = add_filters(["-vf", "scale=2:2", "out.mp4"].map(String::from).to_vec(), &tone_map_filters(&m));
+        assert!(arg_after(&args, "-vf").expect("vf").starts_with("scale=2:2,setparams="));
+    }
+
+    #[test]
     fn encode_args_mute_drops_audio() {
         let mut settings = CompressionSettings::default_target();
         settings.mute_audio = true;
@@ -1557,6 +1629,9 @@ mod tests {
             frame_rate: fps,
             video_codec: Some("h264".to_string()),
             pix_fmt: pix_fmt.map(str::to_string),
+            color_transfer: None,
+            color_primaries: None,
+            color_space: None,
             audio_codec: Some("aac".to_string()),
             audio_track_count: 1,
             video_bitrate_bps: Some(8_000_000),

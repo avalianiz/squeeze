@@ -345,6 +345,74 @@ async fn ten_bit_hevc_becomes_8bit_h264() {
     assert_eq!(t.audio_track_count, 0);
 }
 
+/// Average brightness (0-255 luma) of the first frame.
+fn first_frame_luma(env: &Env, path: &Path) -> f64 {
+    let raw = env.dir.join("luma.raw");
+    assert!(env.system(&[
+        "-i".into(),
+        path.display().to_string(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        "extractplanes=y".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        raw.display().to_string(),
+    ]));
+    let data = std::fs::read(&raw).expect("raw frame");
+    data.iter().map(|&b| b as f64).sum::<f64>() / data.len() as f64
+}
+
+#[tokio::test]
+async fn hdr_becomes_normal_color() {
+    let Some(env) = setup("hdr_becomes_normal_color") else { return };
+    if !env.has_encoder("libx265") {
+        skip("skipping hdr_becomes_normal_color: system ffmpeg has no libx265");
+        return;
+    }
+    // Mid gray in each HDR curve, and where it belongs in normal video.
+    for (transfer, expected) in [("arib-std-b67", 139.0), ("smpte2084", 171.0)] {
+        let src = env.dir.join(format!("{transfer}.mp4"));
+        let x265 = format!(
+            "log-level=error:colorprim=bt2020:transfer={transfer}:colormatrix=bt2020nc:\
+             master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400"
+        );
+        let args = [
+            "-f", "lavfi", "-i", "color=0x808080:s=640x360:r=30:d=2",
+            "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params", &x265,
+            "-color_primaries", "bt2020", "-color_trc", transfer, "-colorspace", "bt2020nc",
+        ];
+        let mut args: Vec<String> = args.map(String::from).to_vec();
+        args.push(src.display().to_string());
+        assert!(env.system(&args), "couldn't generate {transfer}");
+        assert_eq!(probe(&src).await.color_transfer.as_deref(), Some(transfer));
+
+        let mut mute = settings(50);
+        mute.mute_audio = true;
+        let squeezed = squeeze(&src, &settings(50)).await.0;
+        let trimmed = run(&src, &mute, JobKind::Trim, OutputMode::CopyBeside, None).await;
+        for result in [squeezed, trimmed] {
+            let path = Path::new(&result.output_path);
+            let out = probe(path).await;
+            assert_eq!(out.pix_fmt.as_deref(), Some("yuv420p"));
+            assert_eq!(out.color_transfer.as_deref(), Some("bt709"), "{transfer}");
+            assert_eq!(out.color_primaries.as_deref(), Some("bt709"), "{transfer}");
+            assert_eq!(out.color_space.as_deref(), Some("bt709"), "{transfer}");
+            let luma = first_frame_luma(&env, path);
+            assert!((luma - expected).abs() < 6.0, "{transfer} gray came out at {luma}");
+
+            let info = Command::new(binaries::find("ffprobe").expect("bundled ffprobe"))
+                .args(["-v", "error", "-show_streams", "-show_frames", "-read_intervals", "%+#1"])
+                .arg(path)
+                .output()
+                .expect("ffprobe");
+            let info = String::from_utf8_lossy(&info.stdout).to_string();
+            assert!(!info.contains("Mastering display"), "{transfer} kept HDR metadata");
+            assert!(!info.contains("Content light level"), "{transfer} kept HDR metadata");
+        }
+    }
+}
+
 /// An easy scene then a hard one. A single pass can't save bits for the
 /// second and leaves part of the target unused (94.7% used here).
 #[tokio::test]

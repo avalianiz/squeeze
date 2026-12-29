@@ -12,6 +12,14 @@ pub struct Media {
     /// Pixel format of the first video stream, such as yuv420p or yuv420p10le.
     #[serde(default)]
     pub pix_fmt: Option<String>,
+    /// ffprobe's color tags, None when the file has none. A transfer of
+    /// arib-std-b67 (HLG) or smpte2084 (PQ) means HDR.
+    #[serde(default)]
+    pub color_transfer: Option<String>,
+    #[serde(default)]
+    pub color_primaries: Option<String>,
+    #[serde(default)]
+    pub color_space: Option<String>,
     pub audio_codec: Option<String>,
     pub audio_track_count: usize,
     /// Average video bitrate of the source, from the stream if ffprobe has it,

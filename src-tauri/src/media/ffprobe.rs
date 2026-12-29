@@ -104,6 +104,9 @@ fn media_from_probe(path: &Path, probe: FfprobeJson) -> Result<Media, AppError> 
         }),
         video_codec: video.and_then(|stream| stream.codec_name.clone()),
         pix_fmt: video.and_then(|stream| stream.pix_fmt.clone()),
+        color_transfer: video.and_then(|stream| color_tag(&stream.color_transfer)),
+        color_primaries: video.and_then(|stream| color_tag(&stream.color_primaries)),
+        color_space: video.and_then(|stream| color_tag(&stream.color_space)),
         audio_codec: audio.and_then(|stream| stream.codec_name.clone()),
         audio_track_count: probe
             .streams
@@ -128,6 +131,10 @@ fn media_from_probe(path: &Path, probe: FfprobeJson) -> Result<Media, AppError> 
             .as_ref()
             .and_then(|format| format.format_name.clone()),
     })
+}
+
+fn color_tag(value: &Option<String>) -> Option<String> {
+    value.clone().filter(|tag| tag != "unknown")
 }
 
 fn stream_bitrate(stream: &FfprobeStream) -> Option<u64> {
@@ -202,6 +209,9 @@ struct FfprobeStream {
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
     pix_fmt: Option<String>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    color_space: Option<String>,
     bit_rate: Option<String>,
 }
 
@@ -225,6 +235,9 @@ mod tests {
             avg_frame_rate: None,
             r_frame_rate: None,
             pix_fmt: None,
+            color_transfer: None,
+            color_primaries: None,
+            color_space: None,
             bit_rate: bit_rate.map(str::to_string),
         }
     }
