@@ -1,0 +1,9 @@
+# The ffmpeg-sidecars release that app builds and npm run setup:ffmpeg use,
+# with the sha256 of each asset. Downloads that do not match are rejected.
+# After publishing a new release, point this at it with:
+#   scripts/ffmpeg/lock-sidecars.sh <tag>
+tag ffmpeg-sidecars-10
+4b8694a74cf02cf5ad8f7ea56d700b0fc7f48254264fcc089238dd386717fec4  squeeze-ffmpeg-aarch64-apple-darwin.tar.gz
+6759f8c01191349908802f1825e1e6bfe873aa3dd3629dc5f8bd5364898d6f21  squeeze-ffmpeg-x86_64-apple-darwin.tar.gz
+a9dce801363e896c4174484ddc8c8a096fa9f4f51f130af0430bcf29fe7fdc80  squeeze-ffmpeg-x86_64-pc-windows-msvc.zip
+a54edc80796ca466694de759405a0b17dd7d6e4ea0dc9a489bda22a4d104f20f  squeeze-ffmpeg-x86_64-unknown-linux-gnu.tar.gz

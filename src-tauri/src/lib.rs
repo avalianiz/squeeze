@@ -1,8 +1,12 @@
-mod error;
+// error, media and models are public only so tests/ can drive the pipeline.
+#[doc(hidden)]
+pub mod error;
 mod filesystem;
 mod jobs;
-mod media;
-mod models;
+#[doc(hidden)]
+pub mod media;
+#[doc(hidden)]
+pub mod models;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -127,10 +131,18 @@ async fn probe_media(path: String) -> Result<Media, AppError> {
 async fn preview_plan(
     duration_seconds: f64,
     settings: JobSettingsInput,
+    source_video_bitrate_bps: Option<u64>,
+    source_has_audio: Option<bool>,
+    source_video_codec: Option<String>,
 ) -> Result<PlanPreview, AppError> {
     Ok(media::bitrate::preview_plan(
         duration_seconds,
         &CompressionSettings::from_input(&settings),
+        media::bitrate::SourceInfo {
+            video_bitrate_bps: source_video_bitrate_bps,
+            has_audio: source_has_audio,
+            video_codec: source_video_codec.as_deref(),
+        },
     ))
 }
 

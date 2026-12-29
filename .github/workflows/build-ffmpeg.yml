@@ -4,8 +4,11 @@
 #   squeeze-ffmpeg-<triple>.tar.gz  (Linux/macOS)
 #   squeeze-ffmpeg-<triple>.zip     (Windows)
 #
-# Publish a release with tag ffmpeg-sidecars-* so `npm run setup:ffmpeg` can
-# download them. Re-run when scripts/ffmpeg/versions.env or configure-flags change.
+# Every target is then tested on a native runner: the capability check plus
+# the media pipeline tests. Only then is an ffmpeg-sidecars-* release published,
+# with SHA256SUMS. App builds use it once scripts/ffmpeg/sidecars.lock points
+# at it (scripts/ffmpeg/lock-sidecars.sh <tag>).
+# Re-run when scripts/ffmpeg/versions.env or configure-flags.sh change.
 #
 # Manual only.
 
@@ -58,14 +61,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential yasm nasm pkg-config \
+            build-essential nasm pkg-config \
             git curl ca-certificates \
-            mingw-w64
+            mingw-w64 meson ninja-build file \
+            autoconf automake libtool
 
       - name: Install macOS deps
         if: runner.os == 'macOS'
         run: |
-          brew install nasm yasm pkg-config || true
+          brew install nasm pkg-config meson ninja autoconf automake libtool
+
+      - name: Install Rosetta
+        # Lets build.sh run the capability check on the x86_64 binary.
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          softwareupdate --install-rosetta --agree-to-license || true
 
       - name: Build sidecars
         run: |
@@ -83,12 +93,6 @@ jobs:
             .ffmpeg-build/**/ffbuild/config.log
           if-no-files-found: warn
           retention-days: 7
-
-      - name: Verify (native hosts)
-        # Skip Windows (mingw cross) and macOS Intel (cross-built on Apple Silicon runners).
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin'
-        run: |
-          ./scripts/ffmpeg/verify-capabilities.sh "src-tauri/binaries/ffmpeg-${{ matrix.target }}"
 
       - name: Package (tar.gz)
         if: matrix.package == 'tar.gz'
@@ -118,8 +122,116 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  publish:
+  test:
+    # Runs each build where it will run for users, including the Windows and
+    # Intel macOS ones that were cross-compiled.
     needs: ffmpeg
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            # Built on 22.04 for an older glibc, tested on 24.04: its ffmpeg
+            # (6.1) has options the clip generators need that 22.04's 4.4 lacks.
+            os: ubuntu-24.04
+            package: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            package: zip
+          - target: aarch64-apple-darwin
+            os: macos-15
+            package: tar.gz
+          - target: x86_64-apple-darwin
+            # Homebrew has no ffmpeg bottle for Intel runners, so this runs
+            # the Intel tests and sidecars under Rosetta on Apple Silicon.
+            os: macos-15
+            package: tar.gz
+            rust_target: x86_64-apple-darwin
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    name: test (${{ matrix.target }})
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Any skipped test fails the job.
+      SQUEEZE_REQUIRE_MEDIA_TESTS: "1"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: squeeze-ffmpeg-${{ matrix.target }}
+          path: ${{ runner.temp }}/sidecar
+
+      - name: Unpack sidecars
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/binaries
+          PKG="$RUNNER_TEMP/sidecar/squeeze-ffmpeg-${{ matrix.target }}.${{ matrix.package }}"
+          if [[ "${{ matrix.package }}" == "zip" ]]; then
+            # Git Bash on the Windows runners has no unzip.
+            python -m zipfile -e "$PKG" src-tauri/binaries
+          else
+            tar -xzf "$PKG" -C src-tauri/binaries
+          fi
+          ls -lh src-tauri/binaries
+
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg binutils file \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: macOS deps
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install Rosetta
+        if: matrix.rust_target == 'x86_64-apple-darwin'
+        run: softwareupdate --install-rosetta --agree-to-license
+
+      - name: Windows deps
+        if: runner.os == 'Windows'
+        run: |
+          choco install ffmpeg -y --no-progress
+          echo "SQUEEZE_TEST_FFMPEG=$(cygpath -w /c/ProgramData/chocolatey/bin/ffmpeg.exe)" >> "$GITHUB_ENV"
+
+      - name: Capability check
+        run: |
+          EXE=""
+          [[ "${{ matrix.target }}" == *windows* ]] && EXE=".exe"
+          bash scripts/ffmpeg/verify-capabilities.sh \
+            "src-tauri/binaries/ffmpeg-${{ matrix.target }}$EXE" \
+            "src-tauri/binaries/ffprobe-${{ matrix.target }}$EXE"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - run: npm ci
+
+      # Tauri embeds the built frontend, so it has to exist to compile.
+      - name: Build frontend
+        run: npm run build
+
+      - name: Media pipeline tests
+        run: |
+          TARGET_ARGS=()
+          [[ -n "${{ matrix.rust_target }}" ]] && TARGET_ARGS=(--target "${{ matrix.rust_target }}")
+          cargo test --locked --test media_pipeline --manifest-path src-tauri/Cargo.toml \
+            ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -- --nocapture
+
+  publish:
+    needs: test
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -130,6 +242,12 @@ jobs:
           pattern: squeeze-ffmpeg-*
           merge-multiple: true
 
+      - name: Checksums
+        working-directory: artifacts
+        run: |
+          sha256sum squeeze-ffmpeg-* > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Publish ffmpeg-sidecars release
         uses: softprops/action-gh-release@v3
         with:
@@ -138,11 +256,14 @@ jobs:
           body: |
             Squeeze-minimal static ffmpeg/ffprobe sidecars for Tauri `externalBin`.
 
-            Built from `scripts/ffmpeg/`.
-            Extract into `src-tauri/binaries/`, or run `npm run setup:ffmpeg`.
+            Built from `scripts/ffmpeg/` at ${{ github.sha }}.
+            To use it for app builds and `npm run setup:ffmpeg`, run
+            `scripts/ffmpeg/lock-sidecars.sh ffmpeg-sidecars-${{ github.run_number }}` and commit
+            `scripts/ffmpeg/sidecars.lock`.
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
+            artifacts/SHA256SUMS
           fail_on_unmatched_files: true
           # Installed apps look for updates on the latest release, so this must never be it.
           prerelease: true

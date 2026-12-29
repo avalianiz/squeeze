@@ -41,6 +41,8 @@ type Media = {
   frame_rate: number | null;
   video_codec: string | null;
   audio_codec: string | null;
+  audio_track_count?: number;
+  video_bitrate_bps?: number | null;
 };
 
 type JobStatus =
@@ -906,6 +908,10 @@ function App() {
       void invoke<PlanPreview>("preview_plan", {
         durationSeconds: duration,
         settings,
+        sourceVideoBitrateBps: media.video_bitrate_bps ?? null,
+        sourceHasAudio:
+          media.audio_track_count == null ? null : media.audio_track_count > 0,
+        sourceVideoCodec: media.video_codec ?? null,
       })
         .then((plan) => {
           if (!cancelled) {
@@ -3020,15 +3026,20 @@ function App() {
                       >
                         {(
                           [
-                            ["unlimited", "Full"],
-                            ["60", "60"],
-                            ["30", "30"],
+                            [
+                              "unlimited",
+                              "Full",
+                              "Source framerate, capped at 60 fps so phones don't play it in slow motion",
+                            ],
+                            ["60", "60", "Up to 60 fps"],
+                            ["30", "30", "Up to 30 fps"],
                           ] as const
-                        ).map(([value, label]) => (
+                        ).map(([value, label, help]) => (
                           <button
                             key={value}
                             type="button"
                             role="radio"
+                            title={help}
                             className={`segment-item${fpsCap === value ? " is-selected" : ""}`}
                             aria-checked={fpsCap === value}
                             onClick={() => setFpsCap(value)}

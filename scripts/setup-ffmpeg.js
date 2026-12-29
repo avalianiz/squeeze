@@ -17,11 +17,13 @@ if (isWin) {
   const script = path.join(root, "scripts", "setup-ffmpeg.ps1");
   const psArgs = ["-ExecutionPolicy", "Bypass", "-File", script];
   if (args.includes("--build")) {
-    console.error(
-      "Windows source builds are produced by CI (mingw cross-compile).\n" +
-        "Run the Build FFmpeg sidecars workflow, then: npm run setup:ffmpeg"
-    );
-    process.exit(1);
+    // Windows builds cross-compile with mingw in Docker, like CI does.
+    const build = path.join(root, "scripts", "ffmpeg", "docker-build.sh");
+    result = spawnSync("bash", [build], { stdio: "inherit", cwd: root });
+    if (result.error) {
+      console.error("Building on Windows needs Git Bash and Docker Desktop: " + result.error.message);
+    }
+    process.exit(result.status ?? 1);
   }
   if (args.includes("--force") || args.includes("-Force")) {
     psArgs.push("-Force");

@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       ffmpeg_tag:
-        description: "ffmpeg-sidecars release tag (empty = latest ffmpeg-sidecars-*)"
+        description: "ffmpeg-sidecars release tag (empty = the one in scripts/ffmpeg/sidecars.lock)"
         required: false
         default: ""
   push:
@@ -155,12 +155,7 @@ jobs:
           set -euo pipefail
           TAG="${{ github.event.inputs.ffmpeg_tag }}"
           if [[ -z "$TAG" ]]; then
-            TAG="$(gh release list --limit 30 --json tagName,isDraft \
-              --jq '[.[] | select(.tagName|startswith("ffmpeg-sidecars")) | .tagName][0]')"
-          fi
-          if [[ -z "$TAG" || "$TAG" == "null" ]]; then
-            echo "No ffmpeg-sidecars release found. Run Build FFmpeg sidecars first." >&2
-            exit 1
+            TAG="$(bash scripts/ffmpeg/sidecars.sh tag)"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Using FFmpeg sidecars from $TAG"
@@ -176,15 +171,29 @@ jobs:
           TARGET="${{ matrix.target }}"
           EXT="${{ matrix.bundler_ext }}"
           ASSET="squeeze-ffmpeg-${TARGET}.${EXT}"
-          gh release download "$TAG" -p "$ASSET" -D /tmp/ffmpeg-dl
+          bash scripts/ffmpeg/sidecars.sh download "$ASSET" /tmp/ffmpeg-dl "$TAG"
           if [[ "$EXT" == "zip" ]]; then
-            unzip -o "/tmp/ffmpeg-dl/$ASSET" -d src-tauri/binaries
+            # Git Bash on the Windows runners has no unzip.
+            python -m zipfile -e "/tmp/ffmpeg-dl/$ASSET" src-tauri/binaries
           else
             tar -xzf "/tmp/ffmpeg-dl/$ASSET" -C src-tauri/binaries
           fi
           ls -lh src-tauri/binaries/
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The app's ffmpeg arguments need the components in configure-flags.sh.
+      # An older sidecar release would build fine and then fail every encode.
+      # The Intel Mac binary comes from the same flags and cannot run here.
+      - name: Sidecar has what the app needs
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          EXE=""
+          [[ "${{ matrix.target }}" == *windows* ]] && EXE=".exe"
+          bash scripts/ffmpeg/verify-capabilities.sh \
+            "src-tauri/binaries/ffmpeg-${{ matrix.target }}$EXE" \
+            "src-tauri/binaries/ffprobe-${{ matrix.target }}$EXE"
 
       - name: Require update signing key
         shell: bash

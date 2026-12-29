@@ -6,7 +6,7 @@
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1 -Tag ffmpeg-sidecars-YYYYMMDD
+#   powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1 -Tag ffmpeg-sidecars-2
 #   powershell -ExecutionPolicy Bypass -File scripts/setup-ffmpeg.ps1 -Force
 
 param(
@@ -53,6 +53,23 @@ function Get-RepoSlug {
     return $null
 }
 
+$LockPath = Join-Path $RepoRoot "scripts\ffmpeg\sidecars.lock"
+
+# The release tag and per-asset sha256 in scripts/ffmpeg/sidecars.lock.
+function Read-SidecarLock {
+    $lock = @{ Tag = $null; Hashes = @{} }
+    foreach ($line in Get-Content -LiteralPath $LockPath) {
+        $parts = $line.Trim() -split '\s+'
+        if ($parts.Count -ne 2 -or $parts[0].StartsWith("#")) { continue }
+        if ($parts[0] -eq "tag") {
+            $lock.Tag = $parts[1]
+        } elseif ($parts[0].Length -eq 64) {
+            $lock.Hashes[$parts[1]] = $parts[0].ToLowerInvariant()
+        }
+    }
+    return $lock
+}
+
 function Install-FromGitHubRelease {
     $repo = Get-RepoSlug
     if (-not $repo) {
@@ -61,33 +78,18 @@ function Install-FromGitHubRelease {
 
     $assetName = "squeeze-ffmpeg-$TargetTriple.zip"
     $apiBase = "https://api.github.com/repos/$repo"
-
-    if ($Tag) {
-        $releaseUrl = "$apiBase/releases/tags/$Tag"
-    } else {
-        # Prefer a dedicated ffmpeg-sidecars release; else latest release with the asset.
-        $releases = Invoke-RestMethod -Uri "$apiBase/releases?per_page=20" -Headers @{
-            "User-Agent" = "squeeze-setup-ffmpeg"
-            "Accept"     = "application/vnd.github+json"
-        }
-        $match = $releases | Where-Object {
-            $_.tag_name -like "ffmpeg-sidecars*" -or
-            ($_.assets | Where-Object { $_.name -eq $assetName })
-        } | Select-Object -First 1
-        if (-not $match) {
-            return $false
-        }
-        $releaseUrl = $match.url
-    }
-
-    Write-Host "Fetching release metadata: $releaseUrl"
-    $release = Invoke-RestMethod -Uri $releaseUrl -Headers @{
+    $headers = @{
         "User-Agent" = "squeeze-setup-ffmpeg"
         "Accept"     = "application/vnd.github+json"
     }
+    $lock = Read-SidecarLock
+    $useTag = if ($Tag) { $Tag } else { $lock.Tag }
+
+    Write-Host "Fetching release metadata for $useTag"
+    $release = Invoke-RestMethod -Uri "$apiBase/releases/tags/$useTag" -Headers $headers
     $asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
     if (-not $asset) {
-        Write-Host "Release has no asset named $assetName"
+        Write-Host "Release $useTag has no asset named $assetName"
         return $false
     }
 
@@ -97,6 +99,32 @@ function Install-FromGitHubRelease {
         $ZipPath = Join-Path $TempDir $assetName
         Write-Host "Downloading $($asset.browser_download_url) ..."
         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $ZipPath -UseBasicParsing
+
+        # The locked release is checked against sidecars.lock, any other
+        # release against its own SHA256SUMS.
+        if ($useTag -eq $lock.Tag) {
+            $expected = $lock.Hashes[$assetName]
+        } else {
+            $sums = $release.assets | Where-Object { $_.name -eq "SHA256SUMS" } | Select-Object -First 1
+            if (-not $sums) {
+                throw "Release $useTag has no SHA256SUMS, refusing an unchecked download."
+            }
+            $sumsText = (Invoke-WebRequest -Uri $sums.browser_download_url -UseBasicParsing).Content
+            if ($sumsText -is [byte[]]) { $sumsText = [System.Text.Encoding]::UTF8.GetString($sumsText) }
+            $expected = ($sumsText -split "`n" |
+                Where-Object { $_ -match "^([0-9a-fA-F]{64})\s+\*?$([regex]::Escape($assetName))\s*$" } |
+                ForEach-Object { $Matches[1].ToLowerInvariant() } |
+                Select-Object -First 1)
+        }
+        if (-not $expected) {
+            throw "No sha256 known for $assetName in $useTag."
+        }
+        $actual = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            throw "sha256 of $assetName is $actual, expected $expected."
+        }
+        Write-Host "sha256 ok: $assetName"
+
         Expand-Archive -LiteralPath $ZipPath -DestinationPath $TempDir -Force
 
         $ExtractedFfmpeg = Get-ChildItem -Path $TempDir -Recurse -Filter "ffmpeg-$TargetTriple.exe" |
@@ -139,8 +167,8 @@ if (-not $ok) {
     Write-Host "    ffmpeg-$TargetTriple.exe"
     Write-Host "    ffprobe-$TargetTriple.exe"
     Write-Host ""
-    Write-Host "Windows source builds are produced on Linux runners with mingw-w64"
-    Write-Host "(see scripts/ffmpeg/build.sh). Local MSVC source builds are not supported."
+    Write-Host "Or build them from source in Docker (Git Bash):"
+    Write-Host "  bash scripts/ffmpeg/docker-build.sh"
     exit 1
 }
 
