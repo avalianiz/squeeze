@@ -106,7 +106,6 @@ fetch_sources() {
   fetch_pinned zlib https://github.com/madler/zlib.git "$ZLIB_COMMIT"
   check_tag https://github.com/sekrit-twc/zimg.git "release-${ZIMG_VERSION}" "$ZIMG_COMMIT"
   fetch_pinned zimg https://github.com/sekrit-twc/zimg.git "$ZIMG_COMMIT"
-  git -C zimg submodule update -q --init --depth 1 graphengine
   fetch_pinned x264 https://code.videolan.org/videolan/x264.git "$X264_COMMIT" full
 }
 
