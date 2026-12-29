@@ -1,8 +1,12 @@
 ## What's new
 
-- New look: your video takes center stage, with a glow that follows its colors
-- Drag the size bar to squeeze your video down, with a quality estimate as you go
-- New animation while it compresses
-- Videos hit the target size more reliably, even with several audio tracks
-- New option to keep a video that still ends up over the target
-- Layout adapts to smaller windows
+- Better quality at the same file size, because busy scenes now get more of the space
+- HDR videos from phones keep natural colors instead of looking washed out
+- Opens more formats: 3GP, MTS, M2TS, TS, MPG, VOB, OGV, MXF and DV
+- Old camcorder and DVD videos no longer show jagged lines
+- Videos play at normal speed on phones, with the frame rate capped at 60
+- Trims are more accurate and keep their sound in more players
+- Safer replace: if it gets interrupted, your original is kept
+- Security fixes for the built-in video engine
+
+Compressing can take longer than before, especially for HDR videos.
